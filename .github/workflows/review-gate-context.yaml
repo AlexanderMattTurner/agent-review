@@ -2,22 +2,11 @@ name: Review gate (context)
 
 # Registers the required-check CONTEXT name, and nothing else.
 #
-# `sync-required-checks` derives the ruleset's required contexts from the `name:`
-# of every job carrying `# required-check: true`. The gate's verdict, though, is a
-# COMMIT STATUS posted by review-gate.yaml — a status has no job to annotate, so
-# some job somewhere has to carry the name.
-#
-# It cannot be the job that posts the status. That job's own check run lands on
-# the PR head under its name, and it succeeds whenever it managed to post a
-# verdict — including a RED one. Sharing the name would put a green check run and
-# a red status under one required context, and the green would satisfy it: a gate
-# reporting an unresolved finding while the merge goes through. So the name lives
-# here, on a job that CANNOT run on a pull request.
-#
-# `merge_group` is the trigger precisely because this repo has no merge queue, so
-# the job never runs and reports nothing that could compete with the status. A
-# consumer who turns a merge queue on gets the same predicate evaluated on the
-# queue's own sha for free, which is where the check would otherwise be missing.
+# The gate's verdict is a COMMIT STATUS, which has no job to carry the
+# required-check marker, so this job carries the name. It cannot be the job
+# that posts the status: that job's green check run would satisfy the context
+# over a RED status. `merge_group` never fires here, since this repo has no merge
+# queue; a consumer with one gets the predicate evaluated on the queue's sha.
 
 on:
   merge_group:
@@ -26,11 +15,8 @@ permissions: {}
 
 jobs:
   review-posted:
-    # BYTE-IDENTICAL to `gate_context` in config/review-severities.json, which
-    # is where the gate script reads the context it posts under. YAML cannot
-    # read a file, so this name and the two `status-context:` inputs are the
-    # only literals left; renaming one alone leaves every PR waiting on a
-    # context nothing reports.
+    # BYTE-IDENTICAL to `gate_context` in config/review-severities.json and the two
+    # `status-context:` inputs.
     name: Automated review posted # required-check: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -40,16 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The DEFAULT BRANCH, never the queued commit: the batch under test
-          # carries pull-request code, and the gate that judges it must not come
-          # from that code.
+          # The DEFAULT BRANCH, never the queued commit, which carries pull-request code.
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          # review-findings-gate.sh sources the shared review-thread, review
-          # and skip-set libraries and reads the severity SSOT, so every one
-          # must land in the same sparse checkout; without one the script dies
-          # at its `source` line, or at the `jq` that reads the severities,
-          # under `set -e`.
+          # Every file review-findings-gate.sh sources or reads.
           sparse-checkout: |
             .github/reviewer/merge-group-gate.sh
             .github/reviewer/merge-group-prs.sh
@@ -67,17 +47,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          # Through the environment, never spliced into the script body: a
-          # `${{ }}` expansion inside `run:` is textual substitution, so a ref
-          # carrying shell metacharacters would execute as code.
+          # Through the environment: a `${{ }}` expansion in `run:` would execute a ref.
           MG_REF: ${{ github.event.merge_group.head_ref }}
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          # The BASE BRANCH, never merge_group.base_sha: under batching that
-          # field is the previous queue entry (see merge-group-prs.sh).
+          # The BASE BRANCH, never merge_group.base_sha (the previous queue entry).
           MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
-          # No MAX_DELTA_REVIEWS_PER_PR: the gate reads `max_delta_reviews_per_pr`
-          # from the severity config, which review-gate.yaml's leg reads too, so
-          # the queue cannot red a pull request its own head gate let in.
+          # No MAX_DELTA_REVIEWS_PER_PR: the gate reads it from the severity config.
           SEVERITY_CONFIG: config/review-severities.json
         # One evaluation per pull request in the batch; red on any red one.
         run: bash .github/reviewer/merge-group-gate.sh

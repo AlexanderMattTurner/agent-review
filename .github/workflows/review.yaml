@@ -13,17 +13,9 @@
 # rules keep that safe, and every job below holds all three:
 #   1. The checkout is the caller's DEFAULT BRANCH, from the event payload GitHub
 #      writes — never the untrusted PR head, and never the author-chosen base.
-#      Nothing requires a PR to target the default branch, so a `base.ref`
-#      checkout would run branch A's rewritten machinery while PR B's own diff
-#      stays clean.
-#   2. The PR's changes are read only as DATA, through `gh pr diff` in `prepare`
-#      (or, for a diff GitHub will not serve, a git fetch into a scratch bare
-#      repository that runs no diff driver), and they pass the agent-sanitizer
-#      before the agent sees them. The agent
-#      has no shell and no network tool, so it cannot fetch them past the
-#      sanitizer.
-#      The root-cause evidence builder in `prepare` fetches the head's git objects
-#      and never checks them out; its file takes the same sanitizer pass.
+#   2. The PR's changes are read only as DATA in `prepare` (never checked out,
+#      and no diff driver runs), and they pass the agent-sanitizer before the
+#      agent sees them. The agent has no shell and no network tool.
 #   3. Least privilege per job. `read`, the only job that runs a model, holds
 #      `contents: read` alone and posts nothing, in every matrix leg. `post` and
 #      `gate` hold the write scopes and run no model.
@@ -182,13 +174,8 @@ on:
 permissions: {}
 
 jobs:
-  # Decide whether to review. EVERY PR is reviewed — no skip by title, author or
-  # draft state — so a bot-authored or machine-cut release PR gets a genuine read
-  # rather than an unread rubber-stamp. The script then decides `opened` (always —
-  # GitHub fires it once per PR) against `ready_for_review` and `synchronize`,
-  # which both repeat without limit and so review only while the PR has spent
-  # fewer than `max-reviews-per-pr` reads, or when a trusted author's
-  # [opus-review] head-commit opt-in buys another.
+  # Decide whether to review. EVERY PR is reviewed, with no skip by title, author
+  # or draft state. decide-pr-review-trigger.sh owns the read budget.
   decide:
     name: Decide whether to review
     # A dispatch names its pull request in `pr-number`, because a
@@ -197,49 +184,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      # Reads the reviews already on the PR, which is what tells the script how
-      # many of the automatic reads this PR has already spent.
+      # Reads the reviews already on the PR, to count the spent reads.
       pull-requests: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
-      # True only for the never-reviewed trigger, whose read can race a review
-      # that is still generating; prepare re-asks the question from inside the
-      # concurrency group.
+      # True only for the never-reviewed trigger; prepare re-asks inside its group.
       recheck: ${{ steps.decide.outputs.recheck }}
-      # Which pull request, which head, and which budget pays — written by the one
-      # script that decided them, so no later job re-derives them from an event
-      # payload a dispatch run has not got.
+      # Decided once here: a dispatch run has no event payload to re-derive them from.
       pr: ${{ steps.decide.outputs.pr }}
       head_sha: ${{ steps.decide.outputs.head_sha }}
       read: ${{ steps.decide.outputs.read }}
       since: ${{ steps.decide.outputs.since }}
     steps:
-      # No caller checkout at all: this job runs the reviewer's own script and
-      # reads the PR through the API, so the repository under review is never on
-      # disk here.
+      # No caller checkout: the repository under review is never on disk here.
       - &clone-reviewer
         name: Check out the reviewer from its own repository
         env:
           REVIEWER_REPO: ${{ inputs.reviewer-repository }}
-          # Every caller must pass `reviewer-ref`. The fallback reads
-          # `github.job_workflow_sha`, which is EMPTY in the expression context
-          # on a local call and on a cross-repository call alike. It stays here
-          # only so a caller that does set it keeps working.
+          # `github.job_workflow_sha` is EMPTY in the expression context, so every caller
+          # must pass `reviewer-ref`.
           REVIEWER_REF: ${{ inputs.reviewer-ref || github.job_workflow_sha }}
         run: |
-          # Empty means neither the caller nor GitHub named a commit, and a clone
-          # would then run this repository's default branch — which is what
-          # pinning `uses:` is for. Refuse rather than run unpinned code beside
-          # the caller's secrets.
+          # Empty would clone this repository's default branch: refuse unpinned code.
           : "${REVIEWER_REF:?pass reviewer-ref — the commit this reviewer must run. github.job_workflow_sha is empty in the expression context}"
           dest="${RUNNER_TEMP}/reviewer"
           git clone --no-tags "https://github.com/${REVIEWER_REPO}.git" "${dest}"
-          # A ref may be a branch, a tag or a commit sha. `checkout --detach`
-          # takes all three; `clone --branch` refuses a sha, which is the form a
-          # caller pinning its `uses:` line has.
+          # `checkout --detach` takes a branch, a tag or a sha; `clone --branch` refuses a sha.
           git -C "${dest}" checkout --detach "${REVIEWER_REF}"
-          # Outside GITHUB_WORKSPACE on purpose: the reviewed repository's
-          # checkout must not be able to replace the code reviewing it.
+          # Outside GITHUB_WORKSPACE, so the reviewed checkout cannot replace it.
           echo "REVIEWER_DIR=${dest}/.github/reviewer" >>"$GITHUB_ENV"
           # The coverage stamp records which reviewer read the pull request, so a
           # later run can tell a read by an older reviewer from its own.
@@ -272,11 +244,8 @@ jobs:
     name: Fetch and sanitize the PR for review
     needs: decide
     if: needs.decide.outputs.run == 'true'
-    # Concurrency lives on this JOB, not the workflow: a dropped event's skipped
-    # job may or may not displace a queued run, and a gate that strands silently
-    # could not tolerate either answer. cancel-in-progress is false so a started
-    # run always reaches its read. Keyed by PR number, never static, so it
-    # strands no check.
+    # Concurrency on this JOB, keyed by PR number, so it strands no check.
+    # cancel-in-progress is false so a started run always reaches its read.
     concurrency:
       group: claude-pr-review-${{ needs.decide.outputs.pr }}
       cancel-in-progress: false
@@ -309,10 +278,8 @@ jobs:
       - *clone-reviewer
 
       - name: Re-check that the PR still owes a review
-        # Runs INSIDE the concurrency group, so the earlier run's prepare job has
-        # finished: its review is submitted, still generating in its read or
-        # post job (which the script spots through the runs API), or was never
-        # produced. Only decide's never-reviewed trigger can race that way.
+        # Runs INSIDE the concurrency group, so the earlier run's review is submitted,
+        # still generating (spotted through the runs API), or never produced.
         id: recheck
         if: needs.decide.outputs.recheck == 'true'
         env:
@@ -338,9 +305,7 @@ jobs:
         run: bash "${REVIEWER_DIR}/install-input-sanitizer.sh"
 
       - name: Restore the caller's setup cache
-        # A setup command that fetches a pinned toolchain pays that download once
-        # per job. The caller names what to keep and the key that expires it;
-        # naming neither keeps the download. A prepare that skips needs no setup.
+        # The caller names what to keep and the key that expires it.
         if: steps.recheck.outputs.skip != 'true' && inputs.setup-command != '' && inputs.setup-cache-key-files != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -348,19 +313,14 @@ jobs:
           key: ${{ runner.os }}-setup-${{ hashFiles(inputs.setup-cache-key-files) }}
 
       - name: Run the caller's setup command
-        # The caller's own dependency sync, in its trusted base checkout — what
-        # puts the elide command's tools in place.
         if: steps.recheck.outputs.skip != 'true' && inputs.setup-command != ''
         env:
           SETUP_COMMAND: ${{ inputs.setup-command }}
         run: bash -c "$SETUP_COMMAND"
 
       - name: Bail if a newer push already superseded this head
-        # The owed-review re-check runs before the setup steps, so a push landing
-        # inside that window still spends a paid read on a head nobody waits on.
-        # This asks the same question at the last step boundary before the read.
-        # The [opus-review] synchronize opt-in alone is exempt: it has no
-        # guaranteed successor run, so bailing could strand the request.
+        # A push can land after the owed-review re-check, so re-ask before the read.
+        # The [opus-review] opt-in is exempt: no successor run would re-ask for it.
         id: fresh
         if: >-
           steps.recheck.outputs.skip != 'true' &&
@@ -373,10 +333,8 @@ jobs:
         run: bash "${REVIEWER_DIR}/recheck-pr-head-current.sh"
 
       - name: Fetch and sanitize the untrusted PR input
-        # Writes the sanitized files the agent reads, and ROUTES the review: a
-        # diff over max-diff-lines is split per file for the read matrix. No
-        # size skips the read, but an untrusted author past the leg cap is
-        # withheld until a trusted person adds the review label.
+        # Writes the sanitized files the agent reads, and ROUTES the review: a diff
+        # over max-diff-lines is split per file for the read matrix.
         id: prepare
         if: steps.recheck.outputs.skip != 'true' && steps.fresh.outputs.stale != 'true'
         env:
@@ -390,10 +348,7 @@ jobs:
           # The fan-out an untrusted author may start, and the label that lifts it.
           MAX_UNTRUSTED_READ_LEGS: ${{ inputs.max-untrusted-read-legs }}
           REVIEW_LABEL: ${{ inputs.review-label }}
-          # What the coverage stamp will claim, and where an accumulated read
-          # starts. HEAD_SHA is the head decide resolved: prepare refuses to read a
-          # pull request whose head moved since, rather than stamping a head that
-          # no longer exists as covered.
+          # What the coverage stamp will claim. prepare refuses a head that moved since decide.
           HEAD_SHA: ${{ needs.decide.outputs.head_sha }}
           READ: ${{ needs.decide.outputs.read }}
           SINCE: ${{ needs.decide.outputs.since }}
@@ -402,8 +357,7 @@ jobs:
         run: bash "${REVIEWER_DIR}/prepare-pr-review-input.sh"
 
       - name: Hand the sanitized input to the read and post jobs
-        # runner.temp does not survive the job. The post job anchors every
-        # finding against this diff.txt, so both later jobs read the same bytes.
+        # The post job anchors every finding against this same diff.txt.
         if: steps.prepare.conclusion == 'success' && steps.prepare.outputs.stale != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -412,29 +366,21 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  # The ONLY job that runs a model, and it can write to nothing: contents:read
-  # and a token it never hands the agent a tool to use. Each attempt is one
-  # claude-code-action step running the vendored code-review prompt; the steps
-  # below repeat one attempt and one judge through YAML aliases, and
-  # review-ladder.py carries the ladder state between them. One leg per shard,
-  # or the one `whole` leg; every leg runs the same prompt and ladder.
+  # The ONLY job that runs a model, and it can write to nothing. review-ladder.py
+  # carries the credential ladder between the attempt and judge steps aliased below.
+  # One leg per shard, or the one `whole` leg.
   read:
     name: Claude PR review (read)
     needs: [decide, prepare]
     if: needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs.withheld != 'true'
     runs-on: ubuntu-latest
     strategy:
-      # No fail-fast: one leg's credential exhaustion must not cancel the others.
-      # post folds what the legs delivered and says so when one is missing.
+      # No fail-fast: post folds what the legs delivered and says when one is missing.
       fail-fast: false
-      # Every leg draws on the SAME credential pool at the same moment, so one
-      # rate-limited leg costs the PR a complete read, and an unbounded matrix
-      # makes that likelier the larger the PR.
+      # Every leg draws on the SAME credential pool at the same moment.
       max-parallel: 6
       matrix:
         leg: ${{ fromJSON(needs.prepare.outputs.shards) }}
-    # Clears one whole read's measured tail plus the action's own install, the
-    # redacting log upload, and a retry on a fresh credential.
     timeout-minutes: 40
     permissions:
       contents: read # check out the caller's trusted default branch; nothing may be posted
@@ -460,9 +406,7 @@ jobs:
 
       - &restore-setup-cache
         name: Restore the caller's setup cache
-        # A setup command that fetches a pinned toolchain pays that download once
-        # per job. The caller names what to keep and the key that expires it;
-        # naming neither keeps the download.
+        # The caller names what to keep and the key that expires it.
         if: inputs.setup-command != '' && inputs.setup-cache-key-files != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -471,8 +415,6 @@ jobs:
 
       - &run-setup
         name: Run the caller's setup command
-        # The caller's own dependency sync, in its trusted base checkout — what
-        # puts the log redactor's or the gate command's tools in place.
         if: inputs.setup-command != ''
         env:
           SETUP_COMMAND: ${{ inputs.setup-command }}
@@ -513,10 +455,9 @@ jobs:
         # be deleted while this job queues, or a stacked PR's own branch.
         run: bash "${REVIEWER_DIR}/serve-checkout-as-pr-base.sh"
 
-      # One credential attempt. Every copy below is this same step: the judge
-      # step after it sets LADDER_GO, LADDER_RUNG and LADDER_KIND for the next
-      # copy. The token is chosen by rung number here, in the expression, so no
-      # script ever holds a secret and each attempt holds only its own.
+      # One credential attempt; every copy below is this same step. The judge step
+      # sets LADDER_GO, LADDER_RUNG and LADDER_KIND for the next copy. The token is
+      # chosen in the expression, so no script ever holds a secret.
       - &attempt
         name: Read the PR with the code-review plugin
         if: env.LADDER_GO == 'true'
@@ -590,9 +531,8 @@ jobs:
       - *judge
 
       - name: Fail loud if every credential attempt errored
-        # The ladder advances on a proven error; if the LAST attempt still
-        # errored this classifies it — a zero-cost credential failure against a
-        # real run failure — instead of surfacing as the generic "no findings".
+        # Classifies a LAST attempt that still errored: a zero-cost credential failure
+        # against a real run failure.
         env:
           EXECUTION_FILE: ${{ env.REVIEW_EXECUTION_FILE }}
           CONTEXT: Claude PR review attempt
@@ -622,9 +562,8 @@ jobs:
           overwrite: true
 
       - name: Stage the run's Claude logs, redacted
-        # always(): the log is most needed when the job just failed, and equally
-        # when it stayed GREEN on a wrong result, which has no failing step to
-        # hang an upload off. An absent log-redactor publishes NOTHING.
+        # always(): the log is most needed when the job failed or stayed green on a
+        # wrong result. An absent log-redactor publishes NOTHING.
         id: stage_logs
         if: always() && inputs.log-redactor != ''
         timeout-minutes: 5
@@ -654,18 +593,13 @@ jobs:
   post:
     name: Post the PR review
     needs: [decide, prepare, read]
-    # always(): a failed or skipped read still owes the gate a verdict on this
-    # head. A failed prepare, or a head that moved before prepare read it, owes
-    # nothing — that verdict would name a head the PR no longer has. A prepare
-    # that skipped re-posts the gate from `gate` instead, outside this job's
-    # concurrency group, so it can never cancel a pending post that carries a read.
+    # always(): a failed or skipped read still owes the gate a verdict. A failed or
+    # stale prepare owes nothing. A skipped prepare re-posts from `gate` instead.
     if: >-
       always() && needs.prepare.result == 'success' &&
       needs.prepare.outputs.prepared == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # A started post runs to completion, so the review it writes is never thrown
-    # away mid-write.
     concurrency:
       group: claude-pr-review-post-${{ needs.decide.outputs.pr }}
       cancel-in-progress: false
@@ -706,11 +640,8 @@ jobs:
           path: ${{ runner.temp }}/pr-input
 
       - name: Fetch every read leg's review
-        # Not gated on the read job's result: a matrix reports failure when ANY
-        # leg failed, and the legs that delivered still owe the PR their findings.
-        # merge-multiple: v8 extracts a lone pattern match flat into `path` but
-        # several into `path/<artifact>/`; merging always gives `path/<leg>/`.
-        # A withheld read ran no leg, so there is nothing to fetch.
+        # Not gated on the read result: a matrix fails when ANY leg failed. merge-multiple
+        # always gives `path/<leg>/`. A withheld read ran no leg.
         if: needs.prepare.outputs.withheld != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -719,9 +650,7 @@ jobs:
           merge-multiple: true
 
       - name: Fold the legs into one review
-        # Refuses when no leg delivered. A missing leg makes the review say the
-        # read is incomplete, and leaves the marker that keeps it from counting
-        # as a read; merge-shard-reviews.mjs owns that rule.
+        # Refuses when no leg delivered; merge-shard-reviews.mjs owns the incomplete-read rule.
         id: fold
         if: always() && steps.input.outcome == 'success' && needs.prepare.outputs.withheld != 'true'
         env:
@@ -730,8 +659,6 @@ jobs:
         run: node "${REVIEWER_DIR}/merge-shard-reviews.mjs"
 
       - name: Post the structured review
-        # Turns review.json into ONE PR review with inline comments and suggested
-        # edits, validating every anchor against the diff first.
         id: post
         if: always() && steps.fold.outcome == 'success'
         env:
@@ -757,10 +684,8 @@ jobs:
         run: bash "${REVIEWER_DIR}/post-withheld-read.sh"
 
       - name: Report where the reviewer fell short
-        # A shortfall is a defect in the reviewer: this posts ONE comment on
-        # reviewer-defect-issue (or the job summary and a warning). The gate
-        # below holds the merge on the shortfall marker the review carries. A
-        # withheld read is the cap working, not a defect, so it reports nothing.
+        # A shortfall is a defect in the reviewer: ONE comment on reviewer-defect-issue,
+        # or the job summary. A withheld read is the cap working, so it reports nothing.
         if: always() && needs.prepare.outputs.withheld != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -778,17 +703,9 @@ jobs:
 
       - &gate-repost
         name: Re-evaluate the caller's merge gate on the LIVE head
-        # The review posted with the workflow GITHUB_TOKEN, whose events fire no
-        # workflows, so a gate that reads the review never hears about it. This
-        # is the only step that posts a verdict, and always() keeps it running
-        # when an earlier step reddened the job.
-        #
-        # The head is read LIVE, not taken from the event. A read takes long
-        # enough for a push to land inside it, and that push's own run yields to
-        # this one (it sees the read in flight) — so the event's sha is a head
-        # nobody is waiting on, and a verdict posted there leaves the live head
-        # with no event able to clear it. The event's sha is the fallback for a
-        # read that fails, which is the behaviour a missing read would give.
+        # The review posted with the workflow GITHUB_TOKEN fires no workflow, so this
+        # is the only step that posts a verdict. The head is read LIVE: a push that
+        # landed during the read yields to this run. The event's sha is the fallback.
         if: always() && inputs.post-review-command != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -803,11 +720,8 @@ jobs:
           echo "posting the gate verdict on ${REPORT_SHA}"
           bash -c "$POST_REVIEW_COMMAND"
 
-  # The skip path's gate re-post: prepare found the PR owes no read, so no review
-  # posts, but the caller's gate still owes this head a verdict. Its own
-  # concurrency group, never post's: a pending job in a group is cancelled by
-  # the next one queued, and a gate-only run must not cancel a post that carries
-  # a paid read's findings.
+  # The skip path's gate re-post. Its own concurrency group, never post's, so a
+  # gate-only run cannot cancel a pending post that carries a paid read's findings.
   gate:
     name: Re-evaluate the merge gate
     needs: [decide, prepare]
