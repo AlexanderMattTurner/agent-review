@@ -263,6 +263,9 @@ class _LocalGitHub:
             "GH_TOKEN": "fixture-token",
             "GH_NO_UPDATE_NOTIFIER": "1",
             "SSL_CERT_FILE": str(cert),
+            # The reviewer's Node scripts call this server with the runtime's
+            # own fetch, which trusts this CA through this variable instead.
+            "NODE_EXTRA_CA_CERTS": str(cert),
         }
 
     def paged(self, path: str, items: list) -> list:

@@ -160,6 +160,14 @@ def workflow_jobs(workflow_path: Path) -> dict:
     return yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]
 
 
+def node_binary() -> str:
+    """The absolute path of `node`, so a test that runs a reviewer `.mjs` under a
+    hermetic PATH (`/usr/bin:/bin`) still finds the interpreter."""
+    node = shutil.which("node")
+    assert node, "the reviewer's Node scripts need `node` on PATH to be tested"
+    return node
+
+
 def current_path() -> str:
     """The live PATH, so a hermetic test env can still resolve git/bash."""
     return os.environ.get("PATH", "/usr/bin:/bin")
