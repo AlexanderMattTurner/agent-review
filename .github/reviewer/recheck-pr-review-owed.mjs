@@ -38,11 +38,14 @@ import {
 const env = process.env;
 const repo = requireEnv("REPO", "REPO (owner/name) required");
 const pr = requireEnv("PR", "PR (number) required");
-if (!/^[1-9][0-9]*$/.test(pr))
+if (!/^[1-9]\d*$/.test(pr))
   refuse(`PR must be a pull request number, not '${pr}'`);
 const runId = Number(requireEnv("GITHUB_RUN_ID", "GITHUB_RUN_ID required"));
 // owner/repo/.github/workflows/<file>@ref -> <file>, which scopes the runs query to this workflow.
-const workflowFile = requireEnv("GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_REF required")
+const workflowFile = requireEnv(
+  "GITHUB_WORKFLOW_REF",
+  "GITHUB_WORKFLOW_REF required",
+)
   .split("@")[0]
   .split("/")
   .at(-1);
@@ -96,7 +99,10 @@ const headSha =
     : "";
 const labelAddedAt =
   optin === "label"
-    ? requireEnv("LABEL_ADDED_AT", "LABEL_ADDED_AT required for the label opt-in")
+    ? requireEnv(
+        "LABEL_ADDED_AT",
+        "LABEL_ADDED_AT required for the label opt-in",
+      )
     : "";
 
 let count = 0;
@@ -110,7 +116,9 @@ try {
       );
     }
   } else if (optin === "label") {
-    if (reviewsSince(realReviewerReviews(reviews, readsMarkedFrom), labelAddedAt)) {
+    if (
+      reviewsSince(realReviewerReviews(reviews, readsMarkedFrom), labelAddedAt)
+    ) {
       emit(
         "true",
         `a read that landed while this run queued already answers the ${optin} opt-in on ${repo}#${pr}`,
@@ -130,7 +138,10 @@ try {
   );
 }
 if (count >= budget) {
-  emit("true", `${repo}#${pr} has spent all ${budget} ${kind} read(s) — this run buys none`);
+  emit(
+    "true",
+    `${repo}#${pr} has spent all ${budget} ${kind} read(s) — this run buys none`,
+  );
 }
 
 // The earlier run's prepare job released the group while its read and post jobs still generate
@@ -145,13 +156,20 @@ if (count >= budget) {
 // A dispatched accumulated read is narrowed first by the caller's `run-name`, the same handle
 // dispatch-delta-review.mjs bounds its retries with. An opt-in yields to a read of either kind.
 const delta = readKind === "delta" && !optin;
-const event = delta ? "event=workflow_dispatch&" : optin ? "" : "event=workflow_run&";
+const event = delta
+  ? "event=workflow_dispatch&"
+  : optin
+    ? ""
+    : "event=workflow_run&";
 const match = env.RUN_NAME_MATCH || `PR ${pr}`;
 /** @type {number[]} */
 let candidates;
 try {
   const page = await retry(`the in-flight runs of ${repo}`, () =>
-    gh.rest("GET", `repos/${repo}/actions/workflows/${workflowFile}/runs?${event}per_page=100`),
+    gh.rest(
+      "GET",
+      `repos/${repo}/actions/workflows/${workflowFile}/runs?${event}per_page=100`,
+    ),
   );
   candidates = (page.workflow_runs ?? [])
     .filter(
@@ -172,7 +190,9 @@ try {
 // are named "<caller job> / <job name>" in the runs API, and each read leg adds its matrix value
 // after the name, so an anchored match finds no live read and the PR buys a second paid read.
 // The PR number must END at a non-digit, so PR 4 is not PR 42.
-const READ_JOB = new RegExp(`Claude PR review \\(read\\) of PR ${pr}($|[^0-9])`);
+const READ_JOB = new RegExp(
+  `Claude PR review \\(read\\) of PR ${pr}($|[^0-9])`,
+);
 
 /**
  * True when run `id` is the read in flight: one of its read legs is live, or its post job is live
@@ -200,7 +220,9 @@ async function reviewLive(id) {
     reads.some((j) => j.status !== "completed") ||
     (reads.some((j) => j.conclusion === "success") &&
       jobs.some(
-        (j) => (j.name ?? "").endsWith("Post the PR review") && j.status !== "completed",
+        (j) =>
+          (j.name ?? "").endsWith("Post the PR review") &&
+          j.status !== "completed",
       ))
   );
 }

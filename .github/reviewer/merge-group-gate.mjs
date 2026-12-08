@@ -36,7 +36,7 @@ const headSha = requireEnv("MG_HEAD_SHA", "MG_HEAD_SHA required");
 const ref = requireEnv("MG_REF", "MG_REF required");
 
 // ANCHORED to the ref's final component: a branch name is free text and may carry `/pr-123-`.
-const seed = /\/pr-([0-9]+)-[0-9a-fA-F]+$/.exec(ref)?.[1];
+const seed = /\/pr-(?<pr>\d+)-[\dA-Fa-f]+$/.exec(ref)?.groups?.pr;
 if (!seed)
   refuse(`cannot parse a pull request number from merge-group ref '${ref}'`);
 
