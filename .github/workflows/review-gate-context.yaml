@@ -22,6 +22,11 @@ name: Review gate (context)
 on:
   merge_group:
 
+# Node's fetch reads HTTPS_PROXY and NO_PROXY only with this set, as gh reads them. The
+# reviewer's GitHub client refuses to run past a proxy it cannot use.
+env:
+  NODE_USE_ENV_PROXY: "1"
+
 permissions: {}
 
 jobs:
@@ -45,21 +50,17 @@ jobs:
           # from that code.
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          # review-findings-gate.sh sources the shared review-thread, review
-          # and skip-set libraries and reads the severity SSOT, so every one
-          # must land in the same sparse checkout; without one the script dies
-          # at its `source` line, or at the `jq` that reads the severities,
-          # under `set -e`.
+          # The gate is Node over lib-reviews.mjs and lib-github.mjs, and it
+          # reads the severity SSOT, so every one must land in the same sparse
+          # checkout; without one the gate dies at an import, or at the read of
+          # the severities, and the batch is ejected.
           sparse-checkout: |
             .github/reviewer/merge-group-gate.sh
-            .github/reviewer/merge-group-prs.sh
-            .github/reviewer/review-findings-gate.sh
-            .github/reviewer/lib/review-threads.bash
-            .github/reviewer/lib/pr-reviews.bash
-            .github/reviewer/lib/review-markers.bash
+            .github/reviewer/merge-group-gate.mjs
+            .github/reviewer/review-findings-gate.mjs
+            .github/reviewer/lib-reviews.mjs
+            .github/reviewer/lib-github.mjs
             .github/reviewer/lib/shared-names.json
-            .github/reviewer/lib/review-skip-set.bash
-            .github/reviewer/lib-ci-retry.sh
             config/review-severities.json
           sparse-checkout-cone-mode: false
 
@@ -73,7 +74,7 @@ jobs:
           MG_REF: ${{ github.event.merge_group.head_ref }}
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           # The BASE BRANCH, never merge_group.base_sha: under batching that
-          # field is the previous queue entry (see merge-group-prs.sh).
+          # field is the previous queue entry (see merge-group-gate.mjs).
           MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
           # No MAX_DELTA_REVIEWS_PER_PR: the gate reads `max_delta_reviews_per_pr`
           # from the severity config, which review-gate.yaml's leg reads too, so

@@ -122,14 +122,12 @@ jobs:
           sparse-checkout: |
             .github/scripts/dispatch-delta-review-for-sha.mjs
             .github/reviewer/lib-github.mjs
+            .github/reviewer/lib-reviews.mjs
             .github/reviewer/dispatch-delta-review.sh
+            .github/reviewer/dispatch-delta-review.mjs
             .github/reviewer/review-findings-gate.sh
-            .github/reviewer/lib/review-skip-set.bash
-            .github/reviewer/lib/review-threads.bash
-            .github/reviewer/lib/pr-reviews.bash
-            .github/reviewer/lib/review-markers.bash
+            .github/reviewer/review-findings-gate.mjs
             .github/reviewer/lib/shared-names.json
-            .github/reviewer/lib-ci-retry.sh
             config/review-severities.json
           sparse-checkout-cone-mode: false
       - name: Ask for the accumulated review of each PR headed by this commit

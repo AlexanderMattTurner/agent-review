@@ -1,8 +1,8 @@
 """Every file a reviewer script reads must reach the runner that runs it.
 
 A sparse checkout naming individual FILES gets exactly those files, so a job that
-runs a script without one of its dependencies dies at its `source` line under
-`set -e` — or, for the severity SSOT, at the `jq` that reads which findings gate.
+runs a script without one of its dependencies dies at its `source` or `import`
+line — or, for the severity SSOT, at the read of which findings gate.
 A gate that dies posts no verdict, and its required context then hangs at
 "Expected — Waiting for status to be reported".
 """
@@ -19,12 +19,10 @@ REVIEWER_SCRIPTS = ("approve-if-reviewer-hold-clear.sh",)
 
 GATE_DEPS = (
     ".github/reviewer/review-findings-gate.sh",
-    ".github/reviewer/lib/review-threads.bash",
-    ".github/reviewer/lib/pr-reviews.bash",
-    ".github/reviewer/lib/review-markers.bash",
+    ".github/reviewer/review-findings-gate.mjs",
+    ".github/reviewer/lib-reviews.mjs",
+    ".github/reviewer/lib-github.mjs",
     ".github/reviewer/lib/shared-names.json",
-    ".github/reviewer/lib/review-skip-set.bash",
-    ".github/reviewer/lib-ci-retry.sh",
     "config/review-severities.json",
 )
 HOLD_CLEAR_DEPS = (
@@ -38,13 +36,17 @@ HOLD_CLEAR_DEPS = (
 )
 # The dispatcher re-posts the gate verdict when it abandons a read, so the gate
 # and everything it reads must reach the same runner.
-DELTA_DEPS = (".github/reviewer/dispatch-delta-review.sh", *GATE_DEPS)
+DELTA_DEPS = (
+    ".github/reviewer/dispatch-delta-review.sh",
+    ".github/reviewer/dispatch-delta-review.mjs",
+    *GATE_DEPS,
+)
 # The sweep runs all three per PR, so its runner needs the union.
 REVIEWER_SCRIPT_DEPS = {
     "review-findings-gate.sh": GATE_DEPS,
     "merge-group-gate.sh": (
         ".github/reviewer/merge-group-gate.sh",
-        ".github/reviewer/merge-group-prs.sh",
+        ".github/reviewer/merge-group-gate.mjs",
         *GATE_DEPS,
     ),
     "approve-if-reviewer-hold-clear.sh": HOLD_CLEAR_DEPS,

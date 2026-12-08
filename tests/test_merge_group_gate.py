@@ -3,19 +3,20 @@ of the review gate.
 
 The queue ref names only the LAST pull request of a batch. The script must judge
 every pull request the batch carries and red on any red one. It runs the real
-merge-group-prs.sh and review-findings-gate.sh against a `gh` stub that applies
-their own `--jq` filters to canned payloads, so the batch walk and the verdict
-are exercised rather than re-implemented.
+merge-group-gate.mjs and review-findings-gate.mjs against a localhost GitHub
+(`FakeRepo`) holding the batch's compare, each commit's pull requests, the merge
+queue and each pull request's threads, so the batch walk and the verdict are
+exercised rather than re-implemented.
 """
 
 # covers: .github/reviewer/merge-group-gate.sh
 
-import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests._fake_github import FakeRepo
 from tests._helpers import REPO_ROOT
 
 SCRIPT = REPO_ROOT / ".github" / "reviewer" / "merge-group-gate.sh"
@@ -29,98 +30,47 @@ SHAS = {"aaa": [5, 9], "bbb": [7]}
 # whatever the listing says.
 QUEUED = [5, 12]
 
-STUB = r"""#!/usr/bin/env bash
-filter=""; pr=""; path=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --jq) filter="$2"; shift 2 ;;
-    -F) [[ "$2" == pr=* ]] && pr="${2#pr=}"; shift 2 ;;
-    -f) shift 2 ;;
-    api|graphql|--paginate) [[ "$1" == graphql ]] && path=graphql; shift ;;
-    *) path="$1"; shift ;;
-  esac
-done
-case "$path" in
-  */compare/*) jq -r "$filter" "$D/compare.json"; exit ;;
-  */commits/*/pulls) sha="${path#*/commits/}"; jq -r "$filter" "$D/pulls-${sha%/pulls}.json"; exit ;;
-esac
-if [[ "$path" == graphql ]]; then
-  case "$filter" in
-    *reviewThreads.nodes*) jq -r "$filter" "$D/threads-$pr.json"; exit ;;
-    *mergeQueue*) [[ -s "$D/queue-fails" ]] && exit 1; jq -r "$filter" "$D/queue.json"; exit ;;
-    *reviews.nodes*) jq -r "$filter" "$D/reviews.json"; exit ;;
-  esac
-fi
-exit 0
-"""
-
-
-def _page(key: str, nodes: list) -> dict:
-    return {"data": {"repository": {"pullRequest": {key: {"nodes": nodes}}}}}
-
 
 def _run(
     tmp_path: Path, red_prs: set[int], *, queue_fails: bool = False
 ) -> subprocess.CompletedProcess:
-    (tmp_path / "queue-fails").write_text("x" if queue_fails else "")
-    (tmp_path / "compare.json").write_text(
-        json.dumps({"commits": [{"sha": s} for s in SHAS]})
-    )
-    for sha, numbers in SHAS.items():
-        (tmp_path / f"pulls-{sha}.json").write_text(
-            json.dumps([{"number": n} for n in numbers])
+    with FakeRepo(tmp_path, repo="o/r", pr=7) as fake:
+        fake.compares["main...abcdef1"] = {"commits": [{"sha": s} for s in SHAS]}
+        fake.commit_pulls = dict(SHAS)
+        fake.merge_queue = list(QUEUED)
+        if queue_fails:
+            fake.refuse("queue")
+        for pr in (5, 7, 9):
+            fake.add_review(pr=pr, submitted_at="2026-01-01T00:00:00Z")
+            threads = []
+            if pr in red_prs:
+                body = "<!-- severity: blocking -->\nthis breaks"
+                author = {"login": "github-actions"}
+                threads = [
+                    {
+                        "isResolved": False,
+                        "resolvedBy": None,
+                        "path": "a.py",
+                        "line": 1,
+                        "comments": {"nodes": [{"body": body, "author": author}]},
+                    }
+                ]
+            fake.set_threads(threads, pr=pr)
+        return subprocess.run(
+            ["bash", str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                **fake.env,
+                "GH_REPO": "o/r",
+                "MG_REF": REF,
+                "MG_HEAD_SHA": "abcdef1",
+                "MG_BASE_REF": "refs/heads/main",
+                "SEVERITY_CONFIG": str(SEVERITIES),
+                "RETRY_BASE_DELAY": "0",
+            },
         )
-    review = {
-        "state": "COMMENTED",
-        "body": "Automated review.",
-        "author": {"login": "github-actions"},
-        "submittedAt": "2026-01-01T00:00:00Z",
-    }
-    (tmp_path / "reviews.json").write_text(json.dumps(_page("reviews", [review])))
-    entries = [{"pullRequest": {"number": n}} for n in QUEUED]
-    (tmp_path / "queue.json").write_text(
-        json.dumps(
-            {"data": {"repository": {"mergeQueue": {"entries": {"nodes": entries}}}}}
-        )
-    )
-    for pr in (5, 7, 9):
-        threads = []
-        if pr in red_prs:
-            body = "<!-- severity: blocking -->\nthis breaks"
-            author = {"login": "github-actions"}
-            threads = [
-                {
-                    "isResolved": False,
-                    "resolvedBy": None,
-                    "path": "a.py",
-                    "line": 1,
-                    "comments": {"nodes": [{"body": body, "author": author}]},
-                }
-            ]
-        (tmp_path / f"threads-{pr}.json").write_text(
-            json.dumps(_page("reviewThreads", threads))
-        )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "gh").write_text(STUB)
-    (bin_dir / "gh").chmod(0o755)
-    return subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "D": str(tmp_path),
-            "GH_TOKEN": "t",
-            "GH_REPO": "o/r",
-            "MG_REF": REF,
-            "MG_HEAD_SHA": "abcdef1",
-            "MG_BASE_REF": "refs/heads/main",
-            "SEVERITY_CONFIG": str(SEVERITIES),
-            "RETRY_BASE_DELAY": "0",
-        },
-    )
 
 
 @pytest.mark.parametrize(

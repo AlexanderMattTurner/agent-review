@@ -2,12 +2,11 @@
 green, so the two things that matter are WHICH reviews it credits and WHICH
 unresolved threads hold the merge.
 
-The `gh` stub here RUNS the script's own `--jq` filters over canned GraphQL
-payloads instead of returning a pre-filtered answer. The whole safety property
-lives inside those filters — the whole-line severity marker, the icon
-`startswith`, the reviewer-identity select — so a stub that ignored `--jq` would
-report the gate working while testing nothing. Both GraphQL reads go through one
-stub, routed by which node set their filter names.
+The gate runs against a localhost GitHub (`FakeRepo`) that answers its real
+GraphQL reads from canned review and thread nodes, so the whole safety property
+— the whole-line severity marker, the icon `startswith`, the reviewer-identity
+filter — runs in the gate itself, not in a re-implementation of it. The
+threads page by their own cursor, so the cross-page sum is exercised too.
 
 Every green case is paired with a red one over a payload that differs by one
 field, so no test can pass against a gate that answers `success` unconditionally.
@@ -19,8 +18,15 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT, reviewer_marker
+from tests._fake_github import FakeRepo
+from tests._helpers import (
+    REPO_ROOT,
+    _reviewer_lib,
+    coverage_stamp,
+    reviewer_marker,
+)
 
+# The path consumer workflows run; it execs review-findings-gate.mjs.
 SCRIPT = REPO_ROOT / ".github" / "reviewer" / "review-findings-gate.sh"
 SEVERITIES = REPO_ROOT / "config" / "review-severities.json"
 BOT = "github-actions"
@@ -81,96 +87,56 @@ def _gate_proc(
     live_head: str = HEAD_SHA,
     severity_config: Path = SEVERITIES,
     report_sha: str | None = HEAD_SHA,
-) -> tuple[subprocess.CompletedProcess, Path]:
-    """Run the gate against a `gh` stub; return the process and its call log.
+    gate_context: str | None = CONTEXT,
+) -> tuple[subprocess.CompletedProcess, str]:
+    """Run the gate against a localhost GitHub; return the process and every
+    write it made, one `METHOD path k=v …` line each.
 
-    `thread_pages` is one GraphQL PAGE of review threads per element. `gh api
-    graphql --paginate --jq` applies the filter to each page separately and
-    concatenates the results, so the stub does the same — a single-payload stub
-    never exercises the gate's cross-page sum.
+    `thread_pages` is one GraphQL PAGE of review threads per element, served by
+    the threads connection's own cursor, so a gate that summed one page alone
+    would under-read. `live_head=""` is a head the API reports as empty.
 
     `report_sha=None` is the merge-queue leg, where the exit code IS the verdict.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "reviews.json").write_text(
-        json.dumps(
-            {"data": {"repository": {"pullRequest": {"reviews": {"nodes": reviews}}}}}
-        ),
-        encoding="utf-8",
-    )
-    for index, page in enumerate(thread_pages or [threads or []]):
-        (tmp_path / f"threads-{index}.json").write_text(
-            json.dumps(
-                {
-                    "data": {
-                        "repository": {
-                            "pullRequest": {"reviewThreads": {"nodes": page}}
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
+    with FakeRepo(tmp_path, repo="o/r", pr=18) as fake:
+        fake.reviews[18] = reviews
+        fake.thread_pages[18] = thread_pages or [threads or []]
+        fake.pulls[18] = {"head": {"sha": live_head}}
+        res = subprocess.run(
+            ["bash", str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=REPO_ROOT,
+            env={
+                **fake.env,
+                "GH_REPO": "o/r",
+                "PR": "18",
+                "RETRY_BASE_DELAY": "0",
+                **({} if report_sha is None else {"REPORT_SHA": report_sha}),
+                **({} if gate_context is None else {"GATE_CONTEXT": gate_context}),
+                "SEVERITY_CONFIG": str(severity_config),
+                "UNREVIEWED_STATE": unreviewed_state,
+                # Left OUT when None, which is how a consumer that runs no
+                # accumulated read keeps the PR-scoped predicate it had.
+                **(
+                    {}
+                    if max_delta_reviews is None
+                    else {"MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews}
+                ),
+            },
         )
-    log = tmp_path / "gh-calls.txt"
-    # The two GraphQL reads are told apart by the node set their filter names,
-    # which is the only thing that differs between them at the `gh` boundary.
-    stub = f"""#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "{log}"
-filter=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --jq) filter="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-case "$filter" in
-  *reviewThreads.nodes*)
-    for page in "{tmp_path}"/threads-*.json; do jq -r "$filter" "$page"; done
-    exit 0 ;;
-  *reviews.nodes*)       jq -r "$filter" "{tmp_path}/reviews.json"; exit 0 ;;
-  .headRefOid)           printf '%s\\n' "{live_head}"; exit 0 ;;
-esac
-exit 0
-"""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "gh").write_text(stub, encoding="utf-8")
-    (bin_dir / "gh").chmod(0o755)
-
-    res = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=REPO_ROOT,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "GH_TOKEN": "t",
-            "GH_REPO": "o/r",
-            "PR": "18",
-            **({} if report_sha is None else {"REPORT_SHA": report_sha}),
-            "GATE_CONTEXT": CONTEXT,
-            "SEVERITY_CONFIG": str(severity_config),
-            "UNREVIEWED_STATE": unreviewed_state,
-            # Left OUT when None, which is how a consumer that runs no
-            # accumulated read keeps the PR-scoped predicate it had.
-            **(
-                {}
-                if max_delta_reviews is None
-                else {"MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews}
-            ),
-        },
-    )
-    return res, log
+        return res, "\n".join(fake.write_lines())
 
 
 def gate_calls(tmp_path: Path, *args, **kwargs) -> str:
     """Run the gate in its status-posting mode and return the `gh` calls it made.
     The verdict's DESCRIPTION is in them, for the cases whose whole content is
     what the status says."""
-    res, log = _gate_proc(tmp_path, *args, **kwargs)
+    res, writes = _gate_proc(tmp_path, *args, **kwargs)
     assert res.returncode == 0, res.stderr
-    return log.read_text(encoding="utf-8")
+    return writes
 
 
 def queue_leg_exit(tmp_path: Path, *args, **kwargs) -> int:
@@ -199,55 +165,10 @@ def run_gate(*args, **kwargs) -> str:
 def test_the_gate_context_defaults_to_the_severity_ssot(tmp_path: Path) -> None:
     """A caller that passes no GATE_CONTEXT posts under the SSOT's `gate_context`,
     so the context is not restated at each call site."""
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "reviews.json").write_text(
-        json.dumps(
-            {"data": {"repository": {"pullRequest": {"reviews": {"nodes": []}}}}}
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "threads-0.json").write_text(
-        json.dumps(
-            {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
-        ),
-        encoding="utf-8",
-    )
-    log = tmp_path / "calls.log"
-    stub = f"""#!/usr/bin/env bash
-echo "$*" >>"{log}"
-[[ "$1" == graphql ]] || exit 0
-filter=""
-for ((i = 1; i <= $#; i++)); do
-  [[ "${{!i}}" == --jq ]] && {{ j=$((i + 1)); filter="${{!j}}"; }}
-done
-case "$*" in
-  *reviewThreads*) for page in "{tmp_path}"/threads-*.json; do jq -r "$filter" "$page"; done; exit 0 ;;
-  *reviews.nodes*) jq -r "$filter" "{tmp_path}/reviews.json"; exit 0 ;;
-esac
-exit 0
-"""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "gh").write_text(stub, encoding="utf-8")
-    (bin_dir / "gh").chmod(0o755)
-    res = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=REPO_ROOT,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "GH_TOKEN": "t",
-            "GH_REPO": "o/r",
-            "PR": "18",
-            "REPORT_SHA": HEAD_SHA,
-            "SEVERITY_CONFIG": str(SEVERITIES),
-        },
-    )
+    res, writes = _gate_proc(tmp_path, [], gate_context=None)
     assert res.returncode == 0, res.stderr
     expected = json.loads(SEVERITIES.read_text(encoding="utf-8"))["gate_context"]
-    assert f"context={expected}" in log.read_text(encoding="utf-8")
+    assert f"context={expected}" in writes
 
 
 def test_a_reviewed_pr_with_no_findings_is_green(tmp_path: Path) -> None:
@@ -451,27 +372,11 @@ def _covered_review(
 ) -> dict:
     """A reviewer review carrying both stamps post-pr-review.sh writes: the read
     marker that spends the budget, and the coverage stamp naming what it read.
-    Built through the library's own producer so a format change reds here."""
-    marker = subprocess.run(
-        [
-            "bash",
-            "-c",
-            (
-                'source "$1"; printf "%s\\n" "$WHOLE_DIFF_READ_MARKER";'
-                ' coverage_stamp "$2" "$4" "$5" "$3" "$6"'
-            ),
-            "_",
-            str(REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"),
-            head,
-            read,
-            "ba5eba5e",
-            "0e0e0e0e",
-            scope,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    Built through the module's own producer so a format change reds here."""
+    marker = (
+        f"{reviewer_marker('WHOLE_DIFF_READ_MARKER')}\n"
+        f"{coverage_stamp(head, 'ba5eba5e', '0e0e0e0e', read, scope)}\n"
+    )
     return {
         **review("COMMENTED", body=f"Automated review.\n{marker}"),
         "submittedAt": submitted_at,
@@ -839,14 +744,8 @@ def test_an_unknown_reviewer_login_settles_no_hold(
     """Every entry point exports a reviewer login, so this drives the shared
     predicate itself: with no login to exclude, the reviewer's own resolve could
     pass, so nothing settles. The pair: the same thread settles once it is known."""
-    lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "review-threads.bash"
     hold = _hold_thread(resolved=True, resolved_by=PR_AUTHOR, replies=1)
-    program = 'source "$1"; jq -n --argjson t "$2" "\\$t | $REVIEW_THREAD_SETTLED"'
-    proc = subprocess.run(
-        ["bash", "-c", program, "_", str(lib), json.dumps(hold)],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "REVIEWER_LOGIN_BARE": reviewer},
+    answer = _reviewer_lib(
+        "m.threadSettled(JSON.parse(a[0]), a[1])", json.dumps(hold), reviewer
     )
-    assert proc.stdout.strip() == ("true" if settled else "false")
+    assert answer == ("true" if settled else "false")

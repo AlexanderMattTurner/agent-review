@@ -1,19 +1,20 @@
 """Behavioral tests for .github/reviewer/dispatch-delta-review.sh — the filter
 that decides when a pull request has collected enough unread pushes to be worth
-ONE more model read.
+ONE more model read. The path the sweep runs execs dispatch-delta-review.mjs.
 
 It is the only place a review is started outside a push event, so what matters
-is when it refuses. The `gh` stub here runs the script's own `--jq` filters over
-canned GraphQL payloads (the reviews walk and the review threads), because the
-coverage stamp and the gating-severity predicate both live inside those filters.
-Everything else is asserted from what the script actually did: whether
-`gh workflow run` was called, and with which arguments.
+is when it refuses. The script runs against a localhost GitHub (`FakeRepo`)
+holding the reviews, the review threads, the check rollup and the runs, so the
+coverage stamp and the gating-severity predicate run in the script itself.
+Everything else is asserted from what the script actually did: whether it
+POSTed a workflow dispatch, and with which body.
 
 Every dispatching case is paired with a refusing one over inputs that differ by
 one field, so no test passes against a script that dispatches unconditionally.
 """
 
 # covers: .github/reviewer/dispatch-delta-review.sh
+# covers: .github/reviewer/dispatch-delta-review.mjs
 
 import json
 import subprocess
@@ -21,10 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT
+from tests._fake_github import FakeRepo
+from tests._helpers import REPO_ROOT, coverage_stamp, reviewer_marker
 
 SCRIPT = REPO_ROOT / ".github" / "reviewer" / "dispatch-delta-review.sh"
-LIB = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
 SEVERITIES = REPO_ROOT / "config" / "review-severities.json"
 
 PR = 42
@@ -36,27 +37,12 @@ COVERED_AT = "2026-01-01T00:00:00Z"
 
 
 def _stamped(head: str, *, read: str = "first", scope: str = "whole") -> str:
-    """A review body as post-pr-review.sh leaves it, built by the library's own
+    """A review body as post-pr-review.sh leaves it, built by the module's own
     producer so a stamp-format change reds here instead of passing silently."""
-    return subprocess.run(
-        [
-            "bash",
-            "-c",
-            (
-                'set -euo pipefail; source "$1";'
-                ' printf "%s\\n" "$WHOLE_DIFF_READ_MARKER";'
-                ' coverage_stamp "$2" ba5eba5e 0e0e0e0e "$3" "$4"'
-            ),
-            "_",
-            str(LIB),
-            head,
-            read,
-            scope,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    return (
+        f"{reviewer_marker('WHOLE_DIFF_READ_MARKER')}\n"
+        f"{coverage_stamp(head, 'ba5eba5e', '0e0e0e0e', read, scope)}\n"
+    )
 
 
 def _review(
@@ -117,7 +103,10 @@ def dispatch(
     env: dict[str, str] | None = None,
     expect_success: bool = True,
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
-    """Run the real script against a `gh` stub; return (proc, its argv lines).
+    """Run the real script against a localhost GitHub; return (proc, requests).
+
+    The requests are every write as `METHOD path k=v …`, then every read as
+    `GET path?query`, so a case asserts on what the script really sent.
 
     The rollup defaults to one green check, so a case that does not name checks
     is a ready pull request and the refusals below are the one thing it varies.
@@ -126,112 +115,48 @@ def dispatch(
     a review landing mid-decision is driven.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
-
-    def _reviews_payload(nodes: list[dict]) -> str:
-        return json.dumps(
-            {"data": {"repository": {"pullRequest": {"reviews": {"nodes": nodes}}}}}
-        )
-
-    (tmp_path / "reviews.json").write_text(
-        _reviews_payload(reviews or []), encoding="utf-8"
-    )
-    if reviews_after is not None:
-        (tmp_path / "reviews-after.json").write_text(
-            _reviews_payload(reviews_after), encoding="utf-8"
-        )
-    (tmp_path / "threads.json").write_text(
-        json.dumps(
-            {
-                "data": {
-                    "repository": {
-                        "pullRequest": {"reviewThreads": {"nodes": threads or []}}
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "pr.json").write_text(
-        json.dumps(
-            {
-                "state": state,
-                "isDraft": draft,
-                "headRefOid": head,
-                "statusCheckRollup": (
-                    [check("Unit tests")] if rollup is None else rollup
+    with FakeRepo(tmp_path, repo="o/r", pr=PR) as fake:
+        fake.reviews[PR] = list(reviews or [])
+        if reviews_after is not None:
+            fake.reviews_after[PR] = reviews_after
+        fake.set_threads(threads or [])
+        fake.rollups[PR] = [check("Unit tests")] if rollup is None else rollup
+        fake.pulls[PR] = {
+            "state": state.lower(),
+            "draft": draft,
+            "head": {"sha": head, "ref": "a-branch"},
+        }
+        fake.workflow_runs = runs or []
+        proc = subprocess.run(
+            ["bash", str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=REPO_ROOT,
+            env={
+                **fake.env,
+                "GH_REPO": "o/r",
+                "PR": str(PR),
+                "REVIEW_WORKFLOW": REVIEW_WORKFLOW,
+                "SEVERITY_CONFIG": str(severity_config),
+                "GATE_CONTEXT": GATE,
+                **(
+                    {}
+                    if max_delta_reviews is None
+                    else {"MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews}
                 ),
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "runs.json").write_text(
-        json.dumps({"workflow_runs": runs or []}), encoding="utf-8"
-    )
-    log = tmp_path / "gh-calls.txt"
-    log.write_text("", encoding="utf-8")
-    stub = f"""#!/usr/bin/env bash
-printf '%s\\n' "$*" >>"{log}"
-subcommand="$1"
-filter=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --jq) filter="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-case "$filter" in
-  *reviewThreads.nodes*) jq -r "$filter" "{tmp_path}/threads.json"; exit 0 ;;
-  *reviews.nodes*)
-    reads="$(cat "{tmp_path}/reviews-reads.txt" 2>/dev/null || printf 0)"
-    printf '%s' "$((reads + 1))" >"{tmp_path}/reviews-reads.txt"
-    src="{tmp_path}/reviews.json"
-    if [[ "$reads" -ge 1 && -f "{tmp_path}/reviews-after.json" ]]; then
-      src="{tmp_path}/reviews-after.json"
-    fi
-    jq -r "$filter" "$src"; exit 0 ;;
-  .default_branch)       printf 'main\\n'; exit 0 ;;
-esac
-case "$subcommand" in
-  pr)       cat "{tmp_path}/pr.json"; exit 0 ;;
-  api)      jq -r "${{filter:-.}}" "{tmp_path}/runs.json" 2>/dev/null; exit 0 ;;
-  workflow) exit 0 ;;
-esac
-exit 0
-"""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "gh").write_text(stub, encoding="utf-8")
-    (bin_dir / "gh").chmod(0o755)
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=REPO_ROOT,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "GH_TOKEN": "t",
-            "GH_REPO": "o/r",
-            "PR": str(PR),
-            "REVIEW_WORKFLOW": REVIEW_WORKFLOW,
-            "SEVERITY_CONFIG": str(severity_config),
-            "GATE_CONTEXT": GATE,
-            **(
-                {}
-                if max_delta_reviews is None
-                else {"MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews}
-            ),
-            "RETRY_BASE_DELAY": "0",
-            **(env or {}),
-        },
-    )
+                "RETRY_BASE_DELAY": "0",
+                **(env or {}),
+            },
+        )
+        calls = fake.write_lines() + [c for c in fake.calls() if c.startswith("GET ")]
     if expect_success:
         assert proc.returncode == 0, proc.stderr
-    return proc, log.read_text(encoding="utf-8").splitlines()
+    return proc, calls
 
 
 def _dispatched(calls: list[str]) -> list[str]:
-    return [c for c in calls if c.startswith("workflow run")]
+    return [c for c in calls if c.startswith("POST ") and "/dispatches" in c]
 
 
 # ── The dispatching case, and the exact call it makes ─────────────────────────
@@ -242,7 +167,8 @@ def test_a_ready_pr_with_unread_pushes_asks_for_one_read(tmp_path: Path) -> None
     open and green, and nothing has read what the author pushed since."""
     _, calls = dispatch(tmp_path, reviews=[_review(COVERED)])
     assert _dispatched(calls) == [
-        f"workflow run {REVIEW_WORKFLOW} --repo o/r --ref main -f pr={PR}"
+        f"POST /api/v3/repos/o/r/actions/workflows/{REVIEW_WORKFLOW}/dispatches"
+        f' ref=main inputs={{"pr": "{PR}"}}'
     ], calls
 
 
@@ -515,7 +441,7 @@ def _failed_run() -> dict:
 
 
 def _posted_reviews(calls: list[str]) -> list[str]:
-    return [c for c in calls if "pulls/42/reviews" in c and "-X POST" in c]
+    return [c for c in calls if c.startswith("POST ") and "pulls/42/reviews" in c]
 
 
 def test_giving_up_on_a_dying_read_spends_the_budget_out_loud(tmp_path: Path) -> None:
@@ -641,10 +567,17 @@ def test_the_failed_run_window_is_asked_for_in_full(tmp_path: Path) -> None:
     """The retry bound counts runs, so a first page is not an answer: a
     repository running 100 newer dispatches between sweeps drops this pull
     request's failures off it, the count resets, and the read the bound exists to
-    stop is dispatched again. Asserted on the call the script made, because
-    `gh` paginates inside itself and a stub cannot show the later pages."""
-    _, calls = dispatch(tmp_path, reviews=[_review(COVERED)])
+    stop is dispatched again. The runs listing pages 100 at a time here, and this
+    pull request's two failures sit on page two."""
+    newer = [
+        {**_failed_run(), "display_title": f"Claude reviewers — PR {n}"}
+        for n in range(1000, 1100)
+    ]
+    _, calls = dispatch(
+        tmp_path, reviews=[_review(COVERED)], runs=newer + [_failed_run()] * 2
+    )
+    assert _dispatched(calls) == [], calls
+    assert len(_posted_reviews(calls)) == 1, calls
     runs = [c for c in calls if "/runs?" in c]
-    assert len(runs) == 1, calls
-    assert "--paginate" in runs[0], runs[0]
+    assert len(runs) == 2, calls
     assert f"created=%3E%3D{COVERED_AT}" in runs[0], runs[0]

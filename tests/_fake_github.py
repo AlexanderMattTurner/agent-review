@@ -1112,10 +1112,13 @@ class FakeRepo(_LocalGitHub):
     def post_status(self, _m, _b):
         return 201, {"id": self._id()}
 
-    def get_runs(self, _m, _b):
+    def get_runs(self, m, _b):
+        # Paged like the real listing, so a reader that stops at page one
+        # under-counts once the runs outgrow it.
+        path = f"/api/v3/repos/{self.repo}{m.string}"
         return 200, {
             "total_count": len(self.workflow_runs),
-            "workflow_runs": self.workflow_runs,
+            "workflow_runs": self.paged(path, self.workflow_runs),
         }
 
     def get_jobs(self, m, _b):
