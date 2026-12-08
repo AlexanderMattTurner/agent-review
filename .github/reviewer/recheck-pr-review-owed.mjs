@@ -165,6 +165,8 @@ const match = env.RUN_NAME_MATCH || `PR ${pr}`;
 /** @type {number[]} */
 let candidates;
 try {
+  // One page, newest first: a live read sits near the top. A read pushed past 100 newer runs is
+  // missed, and that costs a second paid read, never a skipped one.
   const page = await retry(`the in-flight runs of ${repo}`, () =>
     gh.rest(
       "GET",
@@ -206,12 +208,11 @@ async function reviewLive(id) {
   /** @type {any[]} */
   let jobs;
   try {
-    jobs =
-      (
-        await retry(`the jobs of run ${id}`, () =>
-          gh.rest("GET", `repos/${repo}/actions/runs/${id}/jobs?per_page=100`),
-        )
-      ).jobs ?? [];
+    jobs = (
+      await retry(`the jobs of run ${id}`, () =>
+        gh.pages(`repos/${repo}/actions/runs/${id}/jobs`),
+      )
+    ).flatMap((/** @type {any} */ page) => page.jobs ?? []);
   } catch {
     return false;
   }

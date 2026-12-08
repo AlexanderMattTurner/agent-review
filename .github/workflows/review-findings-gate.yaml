@@ -58,6 +58,8 @@
 #             # covers only the last pull request in the batch.
 #             MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
 #             SEVERITY_CONFIG: <your severity SSOT, from your default branch>
+#             # The script runs Node. Behind a proxy it needs this and Node 22.21+ or 24.5+.
+#             NODE_USE_ENV_PROXY: "1"
 #           run: bash "$RUNNER_TEMP/r/.github/reviewer/merge-group-gate.sh"
 #
 # The script loops because the queue's ref names only the LAST pull request of a

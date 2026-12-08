@@ -58,6 +58,11 @@ if (typeof gateContext !== "string" || gateContext === "") {
   );
 }
 const maxFailedRuns = Number(env.MAX_FAILED_DELTA_RUNS || "2");
+if (!Number.isInteger(maxFailedRuns) || maxFailedRuns < 1) {
+  throw new Error(
+    `MAX_FAILED_DELTA_RUNS must be a positive integer, not '${env.MAX_FAILED_DELTA_RUNS}'`,
+  );
+}
 
 /**
  * Say why no read is asked for, and exit 0.

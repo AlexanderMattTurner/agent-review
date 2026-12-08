@@ -17,14 +17,15 @@ LOGIN_LIB_REL = ".github/scripts/lib/reviewer-login.bash"
 # of the library is that it stops being four.
 REVIEWER_SCRIPTS = ("approve-if-reviewer-hold-clear.sh",)
 
-GATE_DEPS = (
-    ".github/reviewer/review-findings-gate.sh",
+# merge-group-gate.mjs starts the gate's .mjs directly, so it needs every gate dep but the wrapper.
+GATE_MJS_DEPS = (
     ".github/reviewer/review-findings-gate.mjs",
     ".github/reviewer/lib-reviews.mjs",
     ".github/reviewer/lib-github.mjs",
     ".github/reviewer/lib/shared-names.json",
     "config/review-severities.json",
 )
+GATE_DEPS = (".github/reviewer/review-findings-gate.sh", *GATE_MJS_DEPS)
 HOLD_CLEAR_DEPS = (
     ".github/scripts/approve-if-reviewer-hold-clear.sh",
     LOGIN_LIB_REL,
@@ -47,7 +48,7 @@ REVIEWER_SCRIPT_DEPS = {
     "merge-group-gate.sh": (
         ".github/reviewer/merge-group-gate.sh",
         ".github/reviewer/merge-group-gate.mjs",
-        *GATE_DEPS,
+        *GATE_MJS_DEPS,
     ),
     "approve-if-reviewer-hold-clear.sh": HOLD_CLEAR_DEPS,
     "dispatch-delta-review-for-sha.mjs": (
