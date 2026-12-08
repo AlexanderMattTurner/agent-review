@@ -32,7 +32,7 @@ jobs:
     uses: ./.github/workflows/decide-reusable.yaml
     with:
       # POSIX ERE, read by `grep -E` — no PCRE escapes (\d, \w, (?:…)).
-      paths-regex: '^\.github/(workflows/(review|review-handoff-smoke)\.yaml$|reviewer/(merge-shard-reviews|lib-review-cost|lib-cli-args|stage-leg-review)\.mjs$|reviewer/review-handoff-smoke\.sh$)'
+      paths-regex: '^\.github/(workflows/(review|review-handoff-smoke)\.yaml$|reviewer/(merge-shard-reviews|lib-review-cost|lib-cli-args|stage-leg-review|review-handoff-smoke|lib-github)\.mjs$)'
 
   legs:
     name: Stage and upload a read leg (${{ matrix.case }} / ${{ matrix.leg }})
@@ -55,7 +55,7 @@ jobs:
       - name: Stage a stub review
         env:
           LEG: ${{ matrix.leg }}
-        run: bash .github/reviewer/review-handoff-smoke.sh leg "${LEG}"
+        run: node .github/reviewer/review-handoff-smoke.mjs leg "${LEG}"
 
       - name: Upload it as review.yaml's read job does
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -93,7 +93,7 @@ jobs:
       - name: Fold them and check the result
         env:
           CASE: ${{ matrix.case }}
-        run: bash .github/reviewer/review-handoff-smoke.sh fold "${CASE}"
+        run: node .github/reviewer/review-handoff-smoke.mjs fold "${CASE}"
 
   review-handoff-smoke-passed: # required-check: true
     if: always()
