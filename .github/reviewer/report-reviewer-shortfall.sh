@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body with a behavioral suite: the suite runs the real
-#   script as `bash <script>` against a stubbed `gh` on PATH, so the branches are asserted but
-#   no run is ever traced.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Report every way the automated reviewer fell short on this run, as ONE message.
 #
-# A shortfall is a defect in the reviewer, and this makes the defect visible to whoever maintains
-# it. The pull request is held separately: review-findings-gate.sh reads the shortfall marker on
-# the posted review. With REVIEWER_DEFECT_ISSUE set this comments on that issue in GH_REPO; empty,
-# or when GitHub refuses the comment, it writes the same text to the job summary and a warning.
+# With REVIEWER_DEFECT_ISSUE set this comments on that issue in GH_REPO; empty, or when GitHub
+# refuses the comment, it writes the same text to the job summary and a warning.
 #
 # Shortfalls, in the order reported:
 #   - the read job delivered nothing to fold (FOLD_OUTCOME failure or skipped);
