@@ -73,6 +73,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha || inputs.sha }}
   cancel-in-progress: true
 
+# Node's fetch reads HTTPS_PROXY and NO_PROXY only with this set, as gh reads them. The
+# reviewer's GitHub client refuses to run past a proxy it cannot use.
+env:
+  NODE_USE_ENV_PROXY: "1"
+
 permissions: {}
 
 jobs:

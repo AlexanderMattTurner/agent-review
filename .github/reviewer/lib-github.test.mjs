@@ -3,12 +3,16 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { spawn } from "node:child_process";
 
 import {
   GitHub,
   GitHubError,
   endpoints,
+  envProxySupported,
   nextLink,
+  requireProxySupport,
   retry,
   withPerPage,
 } from "./lib-github.mjs";
@@ -147,4 +151,146 @@ test("retry re-runs a failure, then gives up with the last error after RETRY_MAX
     /still down/,
   );
   assert.equal(calls, 3);
+});
+
+test("graphqlNodes walks the connection by its cursor until hasNextPage is false", async () => {
+  seen.length = 0;
+  answer = ({ body }) => {
+    const page =
+      body.variables.endCursor === null ? 0 : Number(body.variables.endCursor);
+    const last = page === 1;
+    return [
+      200,
+      {
+        data: {
+          repo: {
+            things: {
+              pageInfo: {
+                hasNextPage: !last,
+                endCursor: last ? null : String(page + 1),
+              },
+              nodes: [`n${page}`],
+            },
+          },
+        },
+      },
+    ];
+  };
+  const nodes = await client().graphqlNodes("query Q { x }", { a: 1 }, [
+    "repo",
+    "things",
+  ]);
+  assert.deepEqual(nodes, ["n0", "n1"]);
+  assert.deepEqual(
+    seen.map((r) => r.body.variables),
+    [
+      { a: 1, endCursor: null },
+      { a: 1, endCursor: "1" },
+    ],
+  );
+  answer = () => [200, { data: { repo: null } }];
+  await assert.rejects(
+    client().graphqlNodes("query Q { x }", {}, ["repo", "things"]),
+    /no repo.things/,
+  );
+});
+
+test("Node routes fetch through the proxy only from 22.21 and 24.5 on", () => {
+  for (const [version, expected] of [
+    ["20.19.0", false],
+    ["22.20.9", false],
+    ["22.21.0", true],
+    ["23.11.0", false],
+    ["24.4.1", false],
+    ["24.5.0", true],
+    ["25.0.0", true],
+  ]) {
+    assert.equal(envProxySupported(version), expected, version);
+  }
+});
+
+test("a client with a proxy set and no env-proxy support refuses to bypass it", () => {
+  assert.throws(
+    () => requireProxySupport({ HTTPS_PROXY: "http://proxy:3128" }, "22.23.0"),
+    /HTTPS_PROXY is set, but Node 22.23.0 sends fetch past it/,
+  );
+  assert.throws(
+    () =>
+      requireProxySupport(
+        { https_proxy: "http://p", NODE_USE_ENV_PROXY: "1" },
+        "20.19.0",
+      ),
+    /https_proxy is set/,
+  );
+  requireProxySupport(
+    { HTTPS_PROXY: "http://p", NODE_USE_ENV_PROXY: "1" },
+    "22.21.0",
+  );
+  requireProxySupport({}, "20.19.0");
+  assert.throws(
+    () => new GitHub({ HTTPS_PROXY: "http://p" }),
+    /refusing to call GitHub/,
+  );
+});
+
+test("with NODE_USE_ENV_PROXY=1 a request to GitHub goes through HTTPS_PROXY", async (t) => {
+  if (!envProxySupported()) {
+    t.skip(`Node ${process.versions.node} has no env-proxy support`);
+    return;
+  }
+  // A proxy that records each CONNECT and refuses it, so nothing leaves this host.
+  /** @type {string[]} */
+  const connects = [];
+  const proxy = createTcpServer((socket) => {
+    socket.once("data", (chunk) => {
+      connects.push(chunk.toString("latin1").split("\r\n")[0]);
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    });
+  });
+  await new Promise((resolve) =>
+    proxy.listen(0, "127.0.0.1", () => resolve(null)),
+  );
+  const port = /** @type {import("node:net").AddressInfo} */ (proxy.address())
+    .port;
+  const script = `import { GitHub } from ${JSON.stringify(new URL("./lib-github.mjs", import.meta.url).href)};
+await new GitHub().rest("GET", "zen");`;
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {
+    PATH: process.env.PATH,
+    GH_TOKEN: "t",
+    HTTPS_PROXY: `http://127.0.0.1:${port}`,
+  };
+  const run = (/** @type {NodeJS.ProcessEnv} */ extra) =>
+    new Promise((resolve) => {
+      // spawnSync would block this event loop, and with it the proxy that must answer.
+      const child = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", script],
+        {
+          env: { ...env, ...extra },
+        },
+      );
+      let stderr = "";
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("close", (code) => resolve({ code, stderr }));
+    });
+  const routed = /** @type {{code: number, stderr: string}} */ (
+    await run({ NODE_USE_ENV_PROXY: "1" })
+  );
+  assert.notEqual(
+    routed.code,
+    0,
+    "the proxy refused the tunnel, so the request must fail",
+  );
+  assert.deepEqual(connects, ["CONNECT api.github.com:443 HTTP/1.1"]);
+
+  const refused = /** @type {{code: number, stderr: string}} */ (await run({}));
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.stderr, /refusing to call GitHub around the proxy/);
+  assert.equal(
+    connects.length,
+    1,
+    "the refusal must happen before any request",
+  );
+  proxy.close();
 });

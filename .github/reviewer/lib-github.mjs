@@ -12,6 +12,11 @@
 // files and install nothing. An HTTP client package would add an npm install to each of those
 // jobs, which is one more registry fetch, unlocked, in a job that holds the token.
 //
+// A proxy is read the way gh reads it: HTTPS_PROXY (or HTTP_PROXY) and NO_PROXY. Node's
+// `fetch` ignores those variables unless the process starts with NODE_USE_ENV_PROXY=1, which
+// Node 22.21 and 24.5 added. Every workflow that runs these scripts sets it. A client built with a
+// proxy set and that support absent refuses, rather than going around the proxy.
+//
 // retry() keeps the contract of lib-ci-retry.sh: RETRY_MAX attempts (default 5), a first delay
 // of RETRY_BASE_DELAY seconds (default 2) that doubles each time, and the same stderr lines.
 // `gh` exits non-zero on every HTTP error, so the shell scripts retried every refusal, a 404
@@ -38,6 +43,35 @@ export function endpoints(env = process.env) {
     rest: `https://${host}/api/v3`,
     graphql: `https://${host}/api/graphql`,
   };
+}
+
+const PROXY_VARS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+
+/**
+ * True when this Node routes `fetch` through the proxy variables once NODE_USE_ENV_PROXY=1.
+ * @param {string} [version]  a `process.versions.node` string
+ * @returns {boolean}
+ */
+export function envProxySupported(version = process.versions.node) {
+  const [major, minor] = version.split(".").map(Number);
+  return (
+    major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21)
+  );
+}
+
+/**
+ * Refuse to build a client that would bypass a configured proxy.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} [version]
+ */
+export function requireProxySupport(env, version = process.versions.node) {
+  const name = PROXY_VARS.find((v) => env[v]);
+  if (!name) return;
+  if (env.NODE_USE_ENV_PROXY === "1" && envProxySupported(version)) return;
+  throw new Error(
+    `${name} is set, but Node ${version} sends fetch past it unless NODE_USE_ENV_PROXY=1 is set ` +
+      "on Node 22.21+ or 24.5+; refusing to call GitHub around the proxy",
+  );
 }
 
 /** A refusal from GitHub: a non-2xx status, or a GraphQL reply that carries `errors`. */
@@ -122,6 +156,7 @@ export async function retry(label, fn, env = process.env) {
 export class GitHub {
   /** @param {NodeJS.ProcessEnv} [env] */
   constructor(env = process.env) {
+    requireProxySupport(env);
     this.endpoints = endpoints(env);
     this.token = env.GH_TOKEN || env.GITHUB_TOKEN || "";
   }
@@ -224,6 +259,35 @@ export class GitHub {
       );
     }
     return reply.data;
+  }
+
+  /**
+   * Every node of one GraphQL connection, walked by its cursor. The query must declare
+   * `$endCursor: String`, bind it as the connection's `after:`, and select
+   * `pageInfo { hasNextPage endCursor }`, as `gh api graphql --paginate` requires. `path` names
+   * the connection under `data`. A null on that path is a refusal, as gh's `--jq` failed on it.
+   * @param {string} query
+   * @param {Record<string, unknown>} variables
+   * @param {string[]} path
+   * @returns {Promise<any[]>}
+   */
+  async graphqlNodes(query, variables, path) {
+    const nodes = [];
+    /** @type {string | null} */
+    let endCursor = null;
+    for (;;) {
+      const data = await this.graphql(query, { ...variables, endCursor });
+      const connection = path.reduce((at, key) => at?.[key], data);
+      if (!connection) {
+        throw new GitHubError(
+          `GraphQL: no ${path.join(".")} in the reply`,
+          200,
+        );
+      }
+      nodes.push(...connection.nodes);
+      if (!connection.pageInfo?.hasNextPage) return nodes;
+      endCursor = connection.pageInfo.endCursor;
+    }
   }
 }
 

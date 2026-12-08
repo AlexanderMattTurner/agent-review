@@ -20,6 +20,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Node's fetch reads HTTPS_PROXY and NO_PROXY only with this set, as gh reads them. The
+# reviewer's GitHub client refuses to run past a proxy it cannot use.
+env:
+  NODE_USE_ENV_PROXY: "1"
+
 permissions:
   contents: read
 

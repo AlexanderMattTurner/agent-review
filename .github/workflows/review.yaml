@@ -184,6 +184,11 @@ on:
         description: "Eighth-tier credential; empty skips the eighth attempt. A metered Anthropic API key in ANY rung is optional, and the review tries it only after every subscription token has failed."
         required: false
 
+# Node's fetch reads HTTPS_PROXY and NO_PROXY only with this set, as gh reads them. The
+# reviewer's GitHub client refuses to run past a proxy it cannot use.
+env:
+  NODE_USE_ENV_PROXY: "1"
+
 permissions: {}
 
 jobs:
