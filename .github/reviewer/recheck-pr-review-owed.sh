@@ -15,16 +15,15 @@
 # the umbrella run around it. Fails toward REVIEWING: an exhausted query emits
 # skip=false — losing a read the PR still owes is worse than one duplicate.
 #
-# CALLER CONTRACT — review.yaml runs this ONLY on decide's budget arm, which is
-# the sole arm that emits recheck=true. This script judges the BUDGET alone, so
-# it answers skip=true whenever the spent reads already fill it; at
-# `max-reviews-per-pr: 0` that is every PR. Widening the step's `if:` to the
-# `[opus-review]` keyword or the review label would therefore cancel exactly the
-# two reads that are meant to fire whatever the count says.
+# OPTIN names decide's opt-in arm, and then the budget does NOT answer: the
+# `[opus-review]` keyword and the review label fire whatever the count says. The
+# re-check asks that arm's own question instead — `keyword`: has a review read
+# HEAD_SHA; `label`: was a read submitted after LABEL_ADDED_AT — and yields to any
+# read of this PR still in flight.
 #
 # Env: GH_TOKEN, REPO, PR, GITHUB_RUN_ID, GITHUB_WORKFLOW_REF,
-#      MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; READS_MARKED_FROM and
-#      READ_KIND (default `first`) are optional.
+#      MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; READS_MARKED_FROM, READ_KIND
+#      (default `first`), OPTIN, HEAD_SHA and LABEL_ADDED_AT are optional.
 set -euo pipefail
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,6 +31,10 @@ _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$_SCRIPT_DIR/lib/pr-reviews.bash"
 REPO="${REPO:?REPO (owner/name) required}"
 PR="${PR:?PR (number) required}"
+[[ "$PR" =~ ^[1-9][0-9]*$ ]] || {
+  echo "PR must be a pull request number, not '$PR'" >&2
+  exit 1
+}
 RUN_ID="${GITHUB_RUN_ID:?GITHUB_RUN_ID required}"
 # owner/repo/.github/workflows/<file>@ref -> <file>, scoping the runs query to
 # this workflow alone.
@@ -47,7 +50,13 @@ require_delta_review_budget
 # The cutover date the count is read against; empty means the stamp alone decides.
 require_reads_marked_from
 READ_KIND="${READ_KIND:-first}"
-if [[ "$READ_KIND" == "delta" ]]; then
+OPTIN="${OPTIN:-}"
+if [[ -n "$OPTIN" ]]; then
+  # Any read of this PR still in flight answers the opt-in as well as this run
+  # would, so one of them fills it.
+  BUDGET=1
+  KIND="opt-in ($OPTIN)"
+elif [[ "$READ_KIND" == "delta" ]]; then
   BUDGET="$MAX_DELTA_REVIEWS_PER_PR"
   KIND="accumulated"
 else
@@ -64,7 +73,26 @@ emit() {
 reviews_rc=0
 count=0
 spent=""
-if [[ "$READ_KIND" == "delta" ]]; then
+if [[ -n "$OPTIN" ]]; then
+  case "$OPTIN" in
+  keyword)
+    answered="$(reviewer_reviews_ndjson "${REPO%%/*}" "${REPO##*/}" "$PR" 2>/dev/null |
+      reviews_cover_head "${HEAD_SHA:?HEAD_SHA required for the keyword opt-in}")" || reviews_rc=$?
+    ;;
+  label)
+    answered="$(real_reviewer_reviews "${REPO%%/*}" "${REPO##*/}" "$PR" 2>/dev/null |
+      reviews_since "${LABEL_ADDED_AT:?LABEL_ADDED_AT required for the label opt-in}")" || reviews_rc=$?
+    ;;
+  *)
+    echo "OPTIN must be keyword or label, not '$OPTIN'" >&2
+    exit 1
+    ;;
+  esac
+  if [[ "$reviews_rc" -eq 0 && "$answered" == "true" ]]; then
+    emit true "a read that landed while this run queued already answers the $OPTIN opt-in on $REPO#$PR"
+    exit 0
+  fi
+elif [[ "$READ_KIND" == "delta" ]]; then
   # The accumulated reads are the ones `real_reviewer_reviews` filters OUT, so the
   # delta arm counts them off the unfiltered walk through their own stamp.
   spent="$(reviewer_reviews_ndjson "${REPO%%/*}" "${REPO##*/}" "$PR" 2>/dev/null)" || reviews_rc=$?
@@ -86,31 +114,33 @@ fi
 
 # The earlier run's prepare job released the group while its read and post
 # jobs are still generating the review, so no submitted review
-# exists yet. Those jobs are what this run must yield to. A run whose
-# pull_requests list is empty (a fork PR, or a PR that has since closed) never
-# matches, which fails toward reviewing.
+# exists yet. Those jobs are what this run must yield to. A `workflow_run` run
+# names no pull request at the run level, so `_review_live` attributes a run to
+# this PR by its read job, whose name carries the PR number decide resolved.
 #
 # Candidates are filtered client-side on "not completed" rather than with the
 # API's status=in_progress: a run whose read job still waits for a runner reports
 # `queued`. Only runs OLDER than this one count — a newer run is waiting on us.
 #
-# A dispatched accumulated read carries no `pull_requests` entry at all — the run
-# has no pull request payload — so that arm attributes runs by the caller's
-# `run-name`, the same handle dispatch-delta-review.sh bounds its retries with.
+# A dispatched accumulated read is narrowed first by the caller's `run-name`, the
+# same handle dispatch-delta-review.sh bounds its retries with. An opt-in yields to
+# a read of either kind.
 runs_rc=0
-if [[ "$READ_KIND" == "delta" ]]; then
-  runs_event="workflow_dispatch"
+if [[ "$READ_KIND" == "delta" && -z "$OPTIN" ]]; then
+  runs_event="event=workflow_dispatch&"
   # shellcheck disable=SC2016 # a jq program, expanded by jq's own --arg, not bash
   runs_filter='select((.display_title // "") | endswith($match))'
+elif [[ -n "$OPTIN" ]]; then
+  runs_event=""
+  runs_filter='.'
 else
-  runs_event="pull_request_target"
-  # shellcheck disable=SC2016 # a jq program, expanded by jq's own --argjson
-  runs_filter='select(any(.pull_requests[]?.number; . == $pr))'
+  runs_event="event=workflow_run&"
+  runs_filter='.'
 fi
 candidates="$(
   retry_stdout gh api \
-    "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?event=${runs_event}&per_page=100" 2>/dev/null |
-    jq -r --argjson run_id "$RUN_ID" --argjson pr "$PR" --arg match "${RUN_NAME_MATCH:-PR $PR}" \
+    "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?${runs_event}per_page=100" 2>/dev/null |
+    jq -r --argjson run_id "$RUN_ID" --arg match "${RUN_NAME_MATCH:-PR $PR}" \
       ".workflow_runs[]
         | select(.status != \"completed\")
         | select(.id < \$run_id)
@@ -128,16 +158,17 @@ fi
 # read failed — and counting one would emit skip=true and leave this head with no
 # whole-diff read at all, the permanently-unreviewed latch this script exists to
 # prevent.
-# INVARIANT: matched with contains/endswith, never a prefix. A reusable workflow's
+# INVARIANT: matched unanchored at the start, never a prefix. A reusable workflow's
 # jobs are named "<caller job> / <job name>" in the runs API, and each read leg
 # adds its matrix value after the name, so an anchored match finds no live read,
-# this run reviews anyway, and the PR buys a second paid read.
+# this run reviews anyway, and the PR buys a second paid read. The PR number must
+# END at a non-digit, so PR 4 is not PR 42.
 _review_live() {
   local jobs_rc=0 live
   live="$(
     retry_stdout gh api "repos/$REPO/actions/runs/$1/jobs?per_page=100" 2>/dev/null |
-      jq '[.jobs[]] as $jobs
-          | ($jobs | map(select(.name | contains("Claude PR review (read)")))) as $read
+      jq --arg pr "$PR" '[.jobs[]] as $jobs
+          | ($jobs | map(select(.name | test("Claude PR review \\(read\\) of PR " + $pr + "($|[^0-9])")))) as $read
           | if ($read | any(.status != "completed"))
               or (($read | any(.conclusion == "success"))
                   and ($jobs | any((.name | endswith("Post the PR review")) and .status != "completed")))

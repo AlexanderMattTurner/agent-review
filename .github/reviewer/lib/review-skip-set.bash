@@ -11,7 +11,7 @@
 # claim about the CONSUMER'S reviewer, not a judgement that the pull requests
 # are safe: a chore or a dependency bump can be as wrong as anything else, and
 # the title arm keys on text the pull request AUTHOR writes, on a gate running
-# under pull_request_target. So a consumer states its own reviewer's skip set
+# with the base repository's secrets. So a consumer states its own reviewer's skip set
 # explicitly, and one whose reviewer reads everything — this repository's does;
 # see review.yaml's decide job — waives nothing and waits for a real read.
 #

@@ -24,6 +24,16 @@ the prose from the release's commits.
 
 ### Changed
 
+- **Breaking:** no workflow in this repository runs on `pull_request_target` now. A `pull_request_target` run holds your secrets in the run that a pull request event starts, so one checkout of the head there gives the head's code your secrets. The reviewer now starts on `workflow_run`, after an unprivileged trigger workflow completes. GitHub reads the reviewer file from your default branch, and the reviewer runs no pull request code. The reviewer trusts nothing from the trigger run: it reads only the head commit, branch and repository that GitHub sets, and it reads the pull request from the API. `review.yaml`, `review-findings-gate.yaml` and `review-skipped-approval.yaml` all refuse any other event except a `workflow_dispatch` that names `pr-number`. A pull request that deletes or renames the trigger gets no review, and the gate holds it. Do these steps to migrate:
+  1. Copy the trigger file from the README's "Call it" section to `.github/workflows/pr-review-trigger.yaml`. Keep its `name:`, `PR review trigger`, exactly as it is.
+  2. In each caller of these workflows, replace the `pull_request_target` trigger with `workflow_run: { workflows: [PR review trigger], types: [completed] }`. Keep your `workflow_dispatch` and `schedule` triggers.
+  3. Remove from each caller every `if:`, `concurrency:` key or `with:` value that reads `github.event.pull_request`. On `workflow_run` that object is empty. Key a caller's concurrency group on `github.event.workflow_run.head_sha` instead.
+  4. Add `# zizmor: ignore[dangerous-triggers]` to each caller's `on:` line, because zizmor flags every `workflow_run` trigger.
+
+- The review label and the `[opus-review]` commit title now buy one read per request, from the state of the pull request. The label buys one read each time a person adds it, and a read submitted after the latest add answers it. The `[opus-review]` title buys one read of the head it is on, and a review of that head answers it. A later trigger run on the same head buys nothing more. Before, each label event bought a read.
+
+- The skipped-pull-request approval now checks who pushed the head, not who fired the event. It reads the push from the repository activity log, and a head that a person pushed gets a real read. The approval also posts once per head, so a second trigger run on the same head posts no second approval.
+
 - A fix pull request now also gets a `Root cause:` finding when an open pull request in the evidence changes the same file and its title names the same defect. The finding names the one pull request that should own the fix.
 - The root-cause evidence's open-PR section now reads every open pull request, up to 400, with its title, in one GraphQL call per 50. Before, it read only the 30 most recently updated, one REST call each, so in a repository with 190 open pull requests it missed most overlaps.
 - The root-cause evidence now reads test files. A PR that fixes the same flaky test a third time gets the two earlier `fix` commits in section (a), and copies of its changed test lines in section (b). Before, the builder skipped `tests/`, `__tests__/`, `test_*`, `*_test.*`, `*.test.*` and `*.spec.*` files as "not a product defect", so the reviewer saw no history for a repeated test fix. Docs, changelog fragments and Markdown files are still skipped.

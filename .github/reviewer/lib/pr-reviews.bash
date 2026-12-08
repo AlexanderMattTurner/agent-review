@@ -192,6 +192,26 @@ delta_read_abandoned() {
            | select(.read == \"delta\" and .scope == \$abandoned)] | length > 0"
 }
 
+# reviews_cover_head <sha> — stdin is `reviewer_reviews_ndjson` output; prints
+# `true` when some review READ the commit <sha>, by its coverage stamp or, for a
+# review older than the stamp, by the read marker and the commit GitHub recorded.
+# A give-up notice read nothing, so its stamp covers no head.
+reviews_cover_head() {
+  jq -rs --arg sha "$1" --arg read "$WHOLE_DIFF_READ_MARKER" \
+    --arg abandoned "$ABANDONED_COVERAGE_SCOPE" \
+    "any(.[]; (.body // \"\") as \$b | [\$b | $_COVERAGE_CAPTURE] as \$stamp
+         | if (\$stamp | length) > 0
+           then (\$stamp[0].head == \$sha and \$stamp[0].scope != \$abandoned)
+           else ((\$b | contains(\$read)) and (.reviewedSha // \"\") == \$sha) end)"
+}
+
+# reviews_since <timestamp> — stdin is `real_reviewer_reviews` output; prints
+# `true` when one of those reads was submitted after <timestamp>. Both sides are
+# GitHub's RFC3339 UTC form, so string order is time order.
+reviews_since() {
+  jq -rs --arg at "$1" 'any(.[]; (.submittedAt // "") > $at)'
+}
+
 # resolve_delta_review_budget — bind MAX_DELTA_REVIEWS_PER_PR from the environment
 # when it is non-empty, else from `max_delta_reviews_per_pr` in SEVERITY_CONFIG,
 # else leave it EMPTY, which the gate reads as "no accumulated read runs here".

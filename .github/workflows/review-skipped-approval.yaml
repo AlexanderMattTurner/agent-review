@@ -12,19 +12,21 @@ name: Reviewer skip routing (reusable)
 #
 # ── The skip class ────────────────────────────────────────────────────────────
 #
-# A bot author, a same-repo head, not a draft, an event a bot fired — and every
+# A bot author, a same-repo head, not a draft, a head a bot pushed — and every
 # commit bot-authored and signed by GitHub, which classify-review-skip.sh adds by
-# reading the pull request. Every field is
-# one the pull request cannot choose, because a skipped pull request is APPROVED
-# unread. The TITLE is not such a field, so no title reaches this class. A draft
-# is out because the reviewer reads it on `ready_for_review`.
+# reading the pull request. Every field is one the pull request cannot choose,
+# because a skipped pull request is APPROVED unread. The TITLE is not such a
+# field, so no title reaches this class. A draft is out because the reviewer
+# reads it once it is ready.
 #
 # ── Trust model ───────────────────────────────────────────────────────────────
 #
-# The caller fires on `pull_request_target`, so these jobs hold the base
-# repository's secrets. No PR-authored code runs: the scripts come from the
-# reviewer clone, the caller's severity SSOT is read off its DEFAULT BRANCH, and
-# the pull request is read only through the API.
+# The caller fires on `workflow_run`, after the unprivileged trigger workflow ran
+# on the pull request, so these jobs hold the base repository's secrets. No
+# PR-authored code runs: the scripts come from the reviewer clone, the caller's
+# severity SSOT is read off its DEFAULT BRANCH, and the pull request is found
+# and read only through the API (resolve-workflow-run-pr.sh). Nothing the
+# trigger run wrote is read.
 
 on:
   workflow_call:
@@ -58,7 +60,7 @@ on:
         default: "github-actions"
         type: string
       review-label:
-        description: "The label that takes a pull request back OUT of the skip class. The caller must also list `labeled` in its `pull_request_target` types."
+        description: "The label that takes a pull request back OUT of the skip class. The trigger workflow must list `labeled` in its `pull_request` types."
         required: false
         default: "needs-auto-review"
         type: string
@@ -66,6 +68,9 @@ on:
       skip:
         description: "`true` when the reviewer skips this pull request. The caller gates its review job on the negation."
         value: ${{ jobs.classify.outputs.skip }}
+      review-requested:
+        description: "`true` while the pull request carries `review-label`. The caller lets its review job run then, whatever `skip` says."
+        value: ${{ jobs.classify.outputs.review-requested }}
 
 permissions: {}
 
@@ -76,10 +81,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read # clone the reviewer
+      contents: read # clone the reviewer, and read who pushed the head
       pull-requests: read # list this PR's commits
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
+      review-requested: ${{ steps.pr.outputs.found == 'true' && contains(fromJSON(steps.pr.outputs.labels), inputs.review-label) }}
+      pr: ${{ steps.pr.outputs.pr }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
     steps:
       - name: Check out the routing from its own repository
         env:
@@ -100,38 +108,55 @@ jobs:
           git -C "${dest}" checkout --detach "${REVIEWER_REF}"
           echo "REVIEWER_ROOT=${dest}" >>"$GITHUB_ENV"
 
+      - name: Find the pull request and its state
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          # The three fields GitHub sets on the event; nothing the trigger run
+          # wrote is read.
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          if [[ "$EVENT_NAME" != "workflow_run" ]]; then
+            echo "::error::review-skipped-approval.yaml runs on workflow_run, not on ${EVENT_NAME}. See the README's 'Call it' section."
+            exit 1
+          fi
+          bash "${REVIEWER_ROOT}/.github/scripts/resolve-workflow-run-pr.sh"
+
       - id: decide
+        # A stale head or a closed PR resolves to nothing and routes nothing.
+        if: steps.pr.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          # The event-payload half of the class. classify-review-skip.sh adds the
-          # head half and fails closed, so a drift here costs a real review, never
-          # an unread approval.
+          PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          # The half of the class the pull request object answers.
+          # classify-review-skip.sh adds the head half and fails closed, so a drift
+          # here costs a real review, never an unread approval.
           PAYLOAD_SKIP: >-
             ${{
-              github.event.pull_request.draft == false &&
-              github.event.pull_request.head.repo.full_name == github.repository &&
-              github.event.pull_request.user.type == 'Bot'
+              steps.pr.outputs.draft == 'false' &&
+              steps.pr.outputs.head_repo == github.repository &&
+              steps.pr.outputs.author_type == 'Bot'
             }}
-          # The account that fired this event. On `synchronize` it is the pusher,
-          # which no commit field can forge.
-          SENDER_TYPE: ${{ github.event.sender.type }}
         run: bash "${REVIEWER_ROOT}/.github/scripts/classify-review-skip.sh"
 
   approve:
     name: Auto-approve bot PRs the reviewer skips
     needs: classify
-    if: >-
-      contains(fromJSON('["opened","ready_for_review","synchronize"]'), github.event.action) &&
-      needs.classify.outputs.skip == 'true'
+    if: needs.classify.outputs.skip == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Keyed per head and never cancelling a run in flight: a cancel between the
     # approval and the status loses the verdict and leaves the head with a stale
     # one.
     concurrency:
-      group: review-skipped-approval-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      group: review-skipped-approval-${{ needs.classify.outputs.pr }}-${{ needs.classify.outputs.head_sha }}
       cancel-in-progress: false
     permissions:
       contents: read # clone the reviewer, sparse-checkout the caller's severity SSOT
@@ -140,7 +165,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number }}
+      PR: ${{ needs.classify.outputs.pr }}
+      HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
     steps:
       - name: Check out the routing from its own repository
         env:
@@ -180,9 +206,9 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Approve so a review-required ruleset does not strand a skipped PR
-        # Runs on every event this job takes, `synchronize` included: a ruleset
-        # with "dismiss stale reviews" drops this approval on a push, and no
-        # other path re-posts one.
+        # Runs on every trigger, so a head that a push moved gets its approval
+        # back: a ruleset with "dismiss stale reviews" drops it on a push, and no
+        # other path re-posts one. The script approves each head once.
         run: bash "${REVIEWER_ROOT}/.github/scripts/auto-approve-skipped-pr.sh"
 
       - name: Post the gate verdict on this head
@@ -193,7 +219,7 @@ jobs:
         # a red check. That failure stays loud: this job still goes red.
         if: always()
         env:
-          REPORT_SHA: ${{ github.event.pull_request.head.sha }}
+          REPORT_SHA: ${{ needs.classify.outputs.head_sha }}
           GATE_CONTEXT: ${{ inputs.status-context }}
           SEVERITY_CONFIG: ${{ github.workspace }}/${{ inputs.severity-config }}
           UNREVIEWED_STATE: ${{ inputs.unreviewed-state }}

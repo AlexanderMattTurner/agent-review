@@ -1,0 +1,43 @@
+name: PR review trigger
+
+# The UNPRIVILEGED half of the reviewer's trigger, and the file a consumer copies
+# beside its review caller. The privileged callers (claude-review.yaml and
+# review-gate.yaml) run on `workflow_run` when this workflow completes. GitHub
+# reads a `workflow_run` workflow from the default branch, so a pull request
+# cannot change the privileged side. A `pull_request_target` run holds the
+# secrets in the run that the pull request event starts, so one checkout of the
+# head there hands them to the head's code. This split keeps the secrets out of
+# every run that a pull request event starts.
+#
+# This run holds no secrets and no token scope, runs no pull request code, and
+# writes nothing the privileged side reads. On a fork's pull request GitHub runs
+# the PR's OWN copy of this file, so its author controls it. The privileged
+# callers therefore take only the head sha, branch and repository GitHub sets on
+# the `workflow_run` event, and read the pull request's state from the API.
+#
+# The privileged callers bind to this workflow by its `name:`, so keep it fixed.
+# A pull request that deletes or renames this file gets no review, and the
+# review gate stays red on it.
+# concurrency-not-required: each run is one echo, and every run must complete.
+# A pending run that a newer run cancels starts no job, and the privileged side
+# then never hears about the event it was for.
+on:
+  pull_request:
+    # opened, reopened, ready_for_review and synchronize start a read; labeled
+    # carries the review label and the gate's re-check label.
+    types: [opened, reopened, ready_for_review, synchronize, labeled]
+  # A human review or a new review comment can change the gate's verdict.
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Start the privileged review workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "The privileged workflows read this pull request from the API."

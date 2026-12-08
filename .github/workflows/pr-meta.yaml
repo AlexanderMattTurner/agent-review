@@ -11,7 +11,7 @@ name: PR meta
 # read-only token and no secrets, so a job may safely check out and diff the PR
 # head. The two jobs that need a write-scoped token from forks (cancel-on-close,
 # merge-conflict labeling) live in pr-meta-privileged.yaml on
-# pull_request_target — kept OUT of this file so no gate ever shares a workflow
+# workflow_run — kept OUT of this file so no gate ever shares a workflow
 # with a privileged trigger (which would trip CodeQL's untrusted-checkout-in-
 # privileged-context query, file-scoped and blind to the per-job event gating).
 #

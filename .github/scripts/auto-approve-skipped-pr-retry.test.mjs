@@ -29,7 +29,10 @@ function run({ rejectEvents = [] } = {}) {
     ghPath,
     "#!/usr/bin/env bash\n" +
       `REJECT="${reject}"\n` +
-      'if [[ "$1" == "api" ]]; then\n' +
+      // The already-approved read: no review on this pull request yet.
+      'if [[ "$1 $2" == "api graphql" ]]; then\n' +
+      "  exit 0\n" +
+      'elif [[ "$1" == "api" ]]; then\n' +
       '  file="$6"\n' +
       '  event="$(node -e \'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).event)\' "$file")"\n' +
       "  for e in $REJECT; do\n" +
@@ -57,6 +60,7 @@ function run({ rejectEvents = [] } = {}) {
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       PR: "1",
       GH_REPO: "owner/repo",
+      HEAD_SHA: "a".repeat(40),
     },
   });
   rmSync(bin, { recursive: true, force: true });

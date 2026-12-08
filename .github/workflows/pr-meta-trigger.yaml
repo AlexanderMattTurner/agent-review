@@ -1,0 +1,24 @@
+name: PR meta trigger
+
+# The UNPRIVILEGED half of pr-meta-privileged.yaml's pull request trigger. That
+# workflow needs a write token on a fork's pull request too. A `workflow_run` run
+# gets one, and GitHub reads its file from the default branch, so a pull request
+# cannot change it. pr-review-trigger.yaml states the security argument.
+#
+# pr-meta-privileged.yaml binds to this workflow by its `name:`, so keep it fixed.
+# concurrency-not-required: each run is one echo, and every run must complete.
+# A pending run that a newer run cancels starts no job, and the privileged side
+# then never hears about the event it was for.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Start the privileged PR meta workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "pr-meta-privileged.yaml reads this pull request from the API."

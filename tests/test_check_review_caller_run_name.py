@@ -22,8 +22,9 @@ CALLER = textwrap.dedent(
     """\
     name: Claude reviewers
     {run_name}on:
-      pull_request_target:
-        types: [opened]
+      workflow_run:
+        workflows: [PR review trigger]
+        types: [completed]
       workflow_dispatch:
         inputs:
           pr:

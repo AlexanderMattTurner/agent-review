@@ -17,12 +17,40 @@ You call it from your own repository by `uses:`, pinned to a commit with the rel
 
 ## Call it
 
-Put this in a workflow file in your own repository, such as `.github/workflows/claude-review.yaml`.
+Copy two files into your own repository. The first file is the trigger. It holds no secrets and runs no pull request code, and its `name:` is what the second file listens for. Keep the name exactly as it is.
 
 ```yaml
+# .github/workflows/pr-review-trigger.yaml
+name: PR review trigger
+
 on:
-  pull_request_target: # the reviewer never checks the pull request's own code out
-    types: [opened, ready_for_review, synchronize]
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, labeled]
+  # Only a caller of review-findings-gate.yaml needs these two.
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "The review workflow reads this pull request from the API."
+```
+
+The second file is the reviewer, such as `.github/workflows/claude-review.yaml`. GitHub starts it when a run of the trigger completes.
+
+```yaml
+# zizmor flags every `workflow_run` trigger. This one reads only the head
+# fields GitHub sets and runs no pull request code.
+on: # zizmor: ignore[dangerous-triggers]
+  workflow_run:
+    workflows: [PR review trigger]
+    types: [completed]
 
 jobs:
   review:
@@ -51,9 +79,19 @@ jobs:
       # repository for a block a consumer can copy verbatim.
 ```
 
-Three parts of that block need a word of explanation before you copy it.
+Read these notes before you copy the two files.
 
-**The event, `pull_request_target`.** GitHub can start a workflow on a pull request in two ways. The ordinary `pull_request` event runs the code sitting on the pull request's branch, and a fork's pull request gets no secrets there. `pull_request_target` instead takes the workflow file from the BASE branch and gives it the base repository's secrets. The reviewer needs those secrets. The pull request may come from a stranger, so the pull request's own code must never execute. The event alone does not hold that line: a step could still check the head out. What holds it is the checkout, and this reviewer checks out your DEFAULT branch, never the author-chosen base. Nothing stops a pull request from targeting a branch whose machinery was rewritten.
+**The two files, and why there are two.** The reviewer needs your secrets, and the pull request can come from a stranger. So the run that holds the secrets must not run any code or data that the pull request controls. The trigger file runs on the ordinary `pull_request` event, which gives a fork no secrets. It does nothing but complete. The reviewer file runs on `workflow_run`, and that event has three properties that keep your secrets safe:
+
+1. **No pull request code runs.** The reviewer reads the diff through the API, as data. It checks out your DEFAULT branch, never the head and never the base branch that the author chose.
+2. **The reviewer file comes from your default branch.** GitHub reads a `workflow_run` workflow from the default branch only, so a pull request cannot edit it.
+3. **Nothing from the trigger run is trusted.** A fork's pull request can edit its own copy of the trigger file, so that run's name, title, logs and artifacts belong to the author. The reviewer reads only the head commit, branch and repository that GitHub sets on the event. It finds the open pull request at that head through the API, and it reads every other fact there.
+
+The reviewer decides from the state of the pull request, never from the event that fired the trigger. A head that moved before the reviewer started gets no read, and the run for the newer head reads that one instead.
+
+**A pull request that deletes or renames the trigger gets no review.** GitHub runs the pull request's own copy of the trigger file. If that copy is gone, or its `name:` changed, no run completes and the reviewer never starts. The review gate then gets no green verdict for that head, so it fails closed and holds the merge. GitHub also holds the trigger of a first-time contributor until a maintainer approves the run, so that pull request gets no review until then.
+
+**The reviewer's own run is not a check on the pull request.** A `workflow_run` run reports on the default branch. The merge gate posts its verdict on the head as a commit status, and that status is the one to require.
 
 **The `permissions:` block, which is a ceiling.** A called workflow may request only what the calling job already holds. The block above is therefore the maximum, and the jobs inside narrow themselves from it. Granting less than this list does not merely limit the run. It ends the run with the status `startup_failure` before any job starts, and you get no red check to read.
 
@@ -80,7 +118,7 @@ Two secrets are what the reviewer costs. Everything else is a knob:
 | `reads-marked-from`        | none                  | An RFC3339 timestamp: when YOU started running a reviewer that stamps a review as a read. An older review counts as a read with no stamp. Set it when you bump your pin.                                                                                                        |
 | `max-reviews-per-pr`       | `1`                   | How many whole-diff reads one pull request may spend, from 0 to 999. It bounds the automatic triggers; the review label, and `[opus-review]` from an `OWNER`, `MEMBER` or `COLLABORATOR`, fire whatever the count says. `0` turns the automatic reviewer off.                   |
 | `max-delta-reviews-per-pr` | `0`                   | How many ACCUMULATED reads one pull request may spend, from 0 to 999. An accumulated read covers the pushes made since the head the last review read, and runs once the pull request is otherwise ready to merge. `0` turns it off.                                             |
-| `pr-number`                | none                  | The pull request an accumulated read runs on. A `workflow_dispatch` run carries no pull request payload, so the caller passes its own `inputs.pr` here. Leave it empty on a `pull_request_target` run.                                                                          |
+| `pr-number`                | none                  | The pull request an accumulated read runs on. A `workflow_dispatch` run carries no pull request payload, so the caller passes its own `inputs.pr` here. Leave it empty on a `workflow_run` run.                                                                                 |
 | `max-diff-lines`           | `12000`               | Above this many diff lines the read splits per file.                                                                                                                                                                                                                            |
 | `shard-max-lines`          | `4000`                | The most diff lines one part of a split read holds. A part never splits a file, so one large file gets a part of its own.                                                                                                                                                       |
 | `max-untrusted-read-legs`  | `4`                   | The most read parts an author outside your repository may start, from 0 to 999. A larger diff from such an author gets no read until somebody adds the `review-label` label, and the merge gate holds it meanwhile.                                                             |

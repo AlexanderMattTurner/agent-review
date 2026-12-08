@@ -40,7 +40,6 @@ on: # zizmor: ignore[dangerous-triggers]
     # that is not ready, because readiness is the dispatcher's question.
     workflows:
       - Auto-resolve merge conflicts
-      - Claude reviewers
       - Dependabot Auto-Merge
       - Format check
       - Gitleaks Secret Scanning
@@ -48,8 +47,9 @@ on: # zizmor: ignore[dangerous-triggers]
       - Lint
       - Node tests
       - PR meta
-      - PR meta (privileged)
+      - PR meta trigger
       - PR review advisory
+      - PR review trigger
       - Phone Home Improvements
       - Validate config
       - pre-commit
@@ -82,14 +82,15 @@ jobs:
     # a pull request heads no open one — both events report the PULL REQUEST's
     # head, which is what the association below needs.
     #
-    # Naming the two pull request events is also what cuts the re-entry: the read
-    # this job starts is a `workflow_dispatch` of the reviewer, so the reviewer
-    # run it creates completes under an event this test refuses.
+    # Naming the pull request event is also what cuts the re-entry: the read this
+    # job starts is a `workflow_dispatch` of the reviewer, and the reviewer's own
+    # runs are `workflow_run` runs, so every reviewer run completes under an
+    # event this test refuses. The privileged PR workflows run on the default
+    # branch's head, so their unprivileged triggers are the ones listed above.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
-      contains(fromJSON('["pull_request", "pull_request_target"]'),
-      github.event.workflow_run.event))
+      github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
