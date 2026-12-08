@@ -4,6 +4,7 @@ Lives in a regular module (not `conftest.py`) so it can be imported directly
 without manipulating `sys.path` or relying on the conftest plugin loader.
 """
 
+import json
 import os
 import re
 import shutil
@@ -173,17 +174,36 @@ def current_path() -> str:
     return os.environ.get("PATH", "/usr/bin:/bin")
 
 
-def reviewer_marker(name: str) -> str:
-    """A marker string as the bash side binds it: pr-reviews.bash sources
-    review-markers.bash, which reads the one table in lib/shared-names.json. Read
-    through bash rather than copied here, so a rename reds the tests that assert on
-    the marker instead of silently splitting them from it."""
-    lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
+def _reviewer_lib(expression: str, *args: str) -> str:
+    """The value of a JavaScript EXPRESSION over lib-reviews.mjs's exports, bound
+    as `m`, with `args` as `a[0]`, `a[1]`… Read through the module rather than
+    copied here, so a rename reds the tests that assert on it."""
+    lib = REPO_ROOT / ".github" / "reviewer" / "lib-reviews.mjs"
     proc = subprocess.run(
-        ["bash", "-c", 'source "$1"; printf %s "${!2}"', "_", str(lib), name],
+        [
+            node_binary(),
+            "--input-type=module",
+            "-e",
+            f"const m = await import({json.dumps(lib.as_uri())});"
+            f" const a = process.argv.slice(1); process.stdout.write(String({expression}));",
+            *args,
+        ],
         capture_output=True,
         text=True,
         check=True,
     )
-    assert proc.stdout, f"pr-reviews.bash defines no {name}"
     return proc.stdout
+
+
+def reviewer_marker(name: str) -> str:
+    """A marker string as the reviewer binds it: lib-reviews.mjs exports it from
+    the one table in lib/shared-names.json."""
+    value = _reviewer_lib("m[a[0]] ?? ''", name)
+    assert value, f"lib-reviews.mjs exports no {name}"
+    return value
+
+
+def coverage_stamp(head: str, base: str, reviewer: str, read: str, scope: str) -> str:
+    """The coverage stamp line, from the reviewer's own producer, so a format
+    change reds the tests that build fixtures from it."""
+    return _reviewer_lib("m.coverageStamp(...a)", head, base, reviewer, read, scope)

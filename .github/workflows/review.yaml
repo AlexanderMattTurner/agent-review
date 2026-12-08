@@ -300,7 +300,7 @@ jobs:
           MAX_REVIEWS_PER_PR: ${{ inputs.max-reviews-per-pr }}
           MAX_DELTA_REVIEWS_PER_PR: ${{ inputs.max-delta-reviews-per-pr }}
           READS_MARKED_FROM: ${{ inputs.reads-marked-from }}
-        run: bash "${REVIEWER_DIR}/decide-pr-review-trigger.sh"
+        run: node "${REVIEWER_DIR}/decide-pr-review-trigger.mjs"
 
   # Fetch the PR's diff and metadata, sanitize them, and route by size. No model
   # runs here. The re-check that guards the budget runs here too, because this

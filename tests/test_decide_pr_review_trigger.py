@@ -1,4 +1,4 @@
-"""Behavioral tests for .github/reviewer/decide-pr-review-trigger.sh — the gate
+"""Behavioral tests for .github/reviewer/decide-pr-review-trigger.mjs — the gate
 that decides whether review.yaml's reviewer runs. The model is the reusable
 workflow's own input, so this script never picks one.
 
@@ -32,16 +32,15 @@ Contract:
     names arm 1 or 2, so the re-check asks that arm's question
     (see test_recheck_pr_review_owed.py).
   * any other ACTION -> never run.
-  * the head commit message is fetched via `gh api .../commits/<sha>` and the
-    review state via lib/pr-reviews.bash's shared GraphQL read, read as DATA; a
-    `gh` failure yields run=false (no review, no red), never a spurious re-review.
+  * the head commit message is read from `.../commits/<sha>` and the review
+    state through lib-reviews.mjs's shared GraphQL read, both as DATA. A failed
+    read yields run=false (no review, no red), never a spurious re-review.
 
-The tests drive the REAL script with a fake `gh` on PATH so the decision logic
-(not a re-implementation) is exercised; one test pins that the script actually
-head-scopes its API query.
+The tests drive the REAL script against a localhost GitHub (`FakeRepo`), so the
+decision logic is exercised and not a re-implementation of it. One test pins
+that the script reads the head commit by its SHA.
 """
 
-import json
 import re
 import subprocess
 from pathlib import Path
@@ -49,9 +48,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests._helpers import REPO_ROOT, reviewer_marker
+from tests._fake_github import FakeRepo
+from tests._helpers import REPO_ROOT, coverage_stamp, node_binary, reviewer_marker
 
-SCRIPT = REPO_ROOT / ".github" / "reviewer" / "decide-pr-review-trigger.sh"
+SCRIPT = REPO_ROOT / ".github" / "reviewer" / "decide-pr-review-trigger.mjs"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "review.yaml"
 # This repository's own caller of the reusable reviewer. Its `if:` names every
 # event that reaches `decide`, which is what the repeatable-action test walks.
@@ -66,66 +66,32 @@ HEAD_SHA = "cafef00dcafef00dcafef00dcafef00dcafef00d"
 REVIEWED_SHA = "0ldc0de0ldc0de0ldc0de0ldc0de0ldc0de0ldc0"
 
 
-def _fake_gh(
-    tmp_path: Path,
-    *,
-    message: str = "",
-    review_states: tuple[str, ...] = (),
-    fail: bool = False,
-    commits_fail: bool = False,
-    association: str = "OWNER",
-) -> None:
-    """A `gh` stub that records each call's argv (appended to $GH_ARGV_FILE) and
-    answers the API reads the script makes by branching on the request path:
-    `.../commits/<sha>` echoes the head commit `message`, and the `graphql`
-    reviews query emits ONE NDJSON node per entry in `review_states`, oldest
-    first, exactly as `real_reviewer_reviews`' per-page filter would emit them
-    (nothing at all for an empty tuple, which is how "never reviewed" reaches the
-    script). The count is what the script compares against MAX_REVIEWS_PER_PR, so
-    a test spends a read per entry. Exits non-zero for every call when `fail`.
+def _outputs(out_file: Path) -> list[str]:
+    return out_file.read_text(encoding="utf-8").splitlines()
 
-    `commits_fail` refuses the commit read ALONE, the way the real gh refuses one:
-    the HTTP error body goes to STDOUT and the exit status is non-zero. That
-    combination is what a caller can get wrong — the body is a string, so a reader
-    that keeps it on failure searches the error text for the opt-in keyword.
 
-    `.../pulls/<n>` puts a canned REST payload naming `association` as the PR
-    author's `author_association` through the script's own `--jq`, run by real jq."""
-    gh = tmp_path / "gh"
-    msg = message.replace("\\", "\\\\").replace('"', '\\"')
-    # One line per state, dated in order, so the script's latest-by-submittedAt
-    # fold reports the LAST entry and its count reports how many were posted.
-    nodes = "".join(
-        "printf '"
-        f'{{"state":"{state}","body":"read {n} {READ_MARKER}",'
-        f'"submittedAt":"2024-01-{n + 1:02d}T00:00:00Z",'
-        f'"reviewId":"{n + 1}","reviewedSha":"{REVIEWED_SHA}"}}'
-        "\\n' ; "
-        for n, state in enumerate(
-            st.replace("\\", "\\\\").replace('"', '\\"') for st in review_states
-        )
+def _decide(fake: FakeRepo, tmp_path: Path, env: dict[str, str]):
+    """Run the real script against `fake`. Returns (proc, outputs, requests): the
+    requests as one `METHOD /path` line each, so an assertion on what the script
+    asked GitHub reads the server's own log."""
+    out_file = tmp_path / "github_output"
+    out_file.write_text("", encoding="utf-8")
+    proc = subprocess.run(
+        [node_binary(), str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env={
+            **fake.env,
+            "GITHUB_OUTPUT": str(out_file),
+            "REPO": "owner/repo",
+            "PR": "42",
+            # The shared reviews read retries; only the delay is test-tuned, so
+            # the fail-safe test still exercises the real "ladder exhausted" path.
+            "RETRY_BASE_DELAY": "0",
+            **env,
+        },
     )
-    body = (
-        "exit 7\n"
-        if fail
-        else (
-            'case "$*" in\n'
-            f"*graphql*) {nodes} ;;\n"
-            f'*/commits/*) printf "%s" "{msg}" ; exit {7 if commits_fail else 0} ;;\n'
-            "*/pulls/*)\n"
-            '  q=.; prev=""\n'
-            '  for a in "$@"; do [[ "$prev" == --jq ]] && q="$a"; prev="$a"; done\n'
-            f'  printf \'%s\' \'{{"author_association":"{association}","labels":[]}}\''
-            ' | jq -r "$q" ;;\n'
-            "*) ;;\n"
-            "esac\n"
-        )
-    )
-    gh.write_text(
-        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$GH_ARGV_FILE"\n' + body,
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
+    return proc, _outputs(out_file), "\n".join(fake.calls())
 
 
 def _run(
@@ -143,65 +109,57 @@ def _run(
     review_label: str | None = None,
     max_reviews: str = "1",
     max_delta_reviews: str = "1",
-    association: str = "OWNER",
+    association: str | None = "OWNER",
 ) -> tuple[subprocess.CompletedProcess, str, str]:
-    """Run the script with the fake gh on PATH; return (proc, run, argv).
-    `expect_recheck` pins the emitted `recheck` — the flag that asks the review
-    job to re-read the PR's reviews from inside its concurrency group. `base_ref`
-    is put in the environment under both names a base guard would read, so a
-    guard added later turns the non-default-base tests red."""
-    _fake_gh(
-        tmp_path,
-        message=message,
-        review_states=review_states,
-        fail=fail,
-        commits_fail=commits_fail,
-        association=association,
-    )
-    out_file = tmp_path / "github_output"
-    out_file.write_text("", encoding="utf-8")
-    argv_file = tmp_path / "gh_argv"
-    argv_file.write_text("", encoding="utf-8")
-    # A live draft read needs these three to run at all, and it fails OPEN
-    # without them. They are set so that a script which asked the PR for its
-    # draft state would actually place the call, which is what
-    # test_the_decision_never_asks_whether_the_pr_is_a_draft watches for.
-    event = tmp_path / "event.json"
-    event.write_text(json.dumps({"pull_request": {"number": 42}}), encoding="utf-8")
-    runner_temp = tmp_path / "runner_temp"
-    runner_temp.mkdir(exist_ok=True)
-    env = {
-        "PATH": f"{tmp_path}:/usr/bin:/bin",
-        "GITHUB_OUTPUT": str(out_file),
-        "GH_ARGV_FILE": str(argv_file),
-        "GH_TOKEN": "fake",
-        "GITHUB_REPOSITORY": "owner/repo",
-        "GITHUB_EVENT_PATH": str(event),
-        "RUNNER_TEMP": str(runner_temp),
-        "ACTION": action,
-        "REPO": "owner/repo",
-        "HEAD_SHA": head_sha,
-        "PR": "42",
-        "BASE_REF": base_ref,
-        "GITHUB_BASE_REF": base_ref,
-        "LABEL_ADDED_AT": label_added_at,
-        # The script takes no default of its own — review.yaml's input owns the
-        # number — so every run names one, and the shipped default is pinned
-        # against that input by test_the_workflow_owns_the_read_budget.
-        "MAX_REVIEWS_PER_PR": max_reviews,
-        # Same contract as the read budget above: the script defaults neither, so
-        # review.yaml's two inputs stay the one place each number is written.
-        "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
-        # The shared reviews read retries; only the delay is test-tuned, so the
-        # fail-safe test still exercises the real "ladder exhausted" path.
-        "RETRY_BASE_DELAY": "0",
-    }
-    if review_label is not None:
-        env["REVIEW_LABEL"] = review_label
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)], capture_output=True, text=True, env=env
-    )
-    outputs = out_file.read_text(encoding="utf-8").splitlines()
+    """Run the script against a localhost GitHub; return (proc, run, requests).
+
+    Each entry in `review_states` is one reviewer read, dated in order, so the
+    latest-by-submittedAt fold reports the LAST entry and the count reports how
+    many were posted. `fail` makes every request answer 502. `commits_fail`
+    refuses the commit read alone, with an error body that names the opt-in
+    keyword: a reader that kept the body on failure would search it.
+    `association=None` refuses the pull read, so the author is unreadable.
+
+    `expect_recheck` pins the emitted `recheck`, the flag that asks the review
+    job to re-read the PR's reviews from inside its concurrency group.
+    `base_ref` is put in the environment under both names a base guard would
+    read, so a guard added later turns the non-default-base tests red."""
+    with FakeRepo(tmp_path) as fake:
+        fake.commit_messages[head_sha] = message
+        for n, state in enumerate(review_states):
+            fake.add_review(
+                state=state,
+                body=f"read {n} {READ_MARKER}",
+                submitted_at=f"2024-01-{n + 1:02d}T00:00:00Z",
+                commit=REVIEWED_SHA,
+                review_id=n + 1,
+            )
+        if association is None:
+            fake.refuse("pull")
+        else:
+            fake.pulls[42] = {"author_association": association}
+        if commits_fail:
+            fake.refuse("commit", 403, message)
+        if fail:
+            fake.flaky = 10**6
+        env = {
+            "ACTION": action,
+            "HEAD_SHA": head_sha,
+            "BASE_REF": base_ref,
+            "GITHUB_BASE_REF": base_ref,
+            "LABEL_ADDED_AT": label_added_at,
+            # The script takes no default of its own — review.yaml's input owns the
+            # number — so every run names one, and the shipped default is pinned
+            # against that input by test_the_workflow_owns_the_read_budget.
+            "MAX_REVIEWS_PER_PR": max_reviews,
+            # Same contract as the read budget above: the script defaults neither,
+            # so review.yaml's two inputs stay the one place each number is written.
+            "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
+        }
+        if review_label is not None:
+            env["REVIEW_LABEL"] = review_label
+        proc, outputs, requests = _decide(fake, tmp_path, env)
+    assert proc.returncode == 0, proc.stderr
     run_lines = [ln.split("=", 1)[1] for ln in outputs if ln.startswith("run=")]
     assert len(run_lines) == 1, f"expected exactly one run= line, got {run_lines}"
     # The model is the reusable workflow's `model` input, so this script must not
@@ -214,7 +172,7 @@ def _run(
     assert len(recheck) == 1, f"expected exactly one recheck= line, got {recheck}"
     if expect_recheck is not None:
         assert recheck[0] == expect_recheck
-    return proc, run_lines[0], argv_file.read_text(encoding="utf-8")
+    return proc, run_lines[0], requests
 
 
 def test_a_pr_nothing_has_read_gets_its_first_read(tmp_path: Path) -> None:
@@ -335,7 +293,11 @@ def test_a_push_after_any_verdict_is_not_re_read(tmp_path: Path, state: str) -> 
     assert proc.returncode == 0, proc.stderr
     assert run == "false"
     assert "graphql" in argv
-    assert "--paginate" in argv, "a PR can have more reviews than one page holds"
+    # The server refuses a reviews query that binds no cursor, so a read that
+    # could never reach page two lands on the fail-safe, not on this verdict.
+    assert "could not read" not in proc.stdout, (
+        "a PR can have more reviews than one page holds"
+    )
 
 
 def test_a_trigger_keyword_wins_over_a_spent_review(tmp_path: Path) -> None:
@@ -533,37 +495,6 @@ def test_unhandled_action_does_not_review(tmp_path: Path, action: str) -> None:
     assert "/commits/" not in argv, "an unhandled action must not read a commit"
 
 
-# The `_fake_gh` above hands the script one canned node, so it never runs the real
-# filter in lib/pr-reviews.bash. Under `--paginate`, gh applies `--jq` to EACH page
-# separately and streams the results, and the shared function's trailing `jq -rs`
-# folds that stream to the latest by submittedAt. The stub below reproduces the
-# per-page application, so the login match and the cross-page fold are genuinely
-# exercised.
-_FAKE_GH_REAL_JQ = r"""#!/usr/bin/env bash
-printf "%s\n" "$*" >>"$GH_ARGV_FILE"
-argv=("$@")
-jq_prog=""
-for ((i = 0; i < ${#argv[@]}; i++)); do
-  [[ "${argv[i]}" == "--jq" ]] && jq_prog="${argv[i + 1]}"
-done
-case "$*" in
-*graphql*)
-  # One `--jq` application per page, exactly as gh --paginate does it. Each canned
-  # page is a nodes array, wrapped back into the response envelope the real filter
-  # indexes into.
-  jq -c '.[]' "$REVIEWS_JSON" | while IFS= read -r nodes; do
-    printf '%s' "$nodes" |
-      jq -c '{data: {repository: {pullRequest: {reviews: {nodes: .}}}}}' |
-      jq -r "$jq_prog"
-  done
-  ;;
-*/commits/*) printf "%s" "${HEAD_MSG:-}" ;;
-*/pulls/*) printf '%s' '{"author_association":"OWNER","labels":[]}' | jq -r "$jq_prog" ;;
-*) ;;
-esac
-"""
-
-
 def _run_real_jq(
     tmp_path: Path,
     *,
@@ -571,42 +502,29 @@ def _run_real_jq(
     message: str = "",
     max_reviews: str = "1",
 ) -> tuple[str, str]:
-    """Run the real script with a gh stub that applies its --jq once per page of a
-    canned payload (a list of per-page review-NODE arrays), as gh --paginate does.
-    Returns (run, decision-line): the decision line because run=false has
-    TWO producers — a spent review and the API fail-safe — and only the reason
+    """Run the real script against review NODES served in the given pages, so the
+    login match and the fold across pages run on the shared read itself.
+    Returns (run, decision-line): the decision line because run=false has TWO
+    producers — a spent review and the API fail-safe — and only the reason
     distinguishes them."""
-    gh = tmp_path / "gh"
-    gh.write_text(_FAKE_GH_REAL_JQ, encoding="utf-8")
-    gh.chmod(0o755)
-    reviews_json = tmp_path / "reviews.json"
-    reviews_json.write_text(json.dumps(reviews_pages), encoding="utf-8")
-    out_file = tmp_path / "github_output"
-    out_file.write_text("", encoding="utf-8")
-    argv_file = tmp_path / "gh_argv"
-    argv_file.write_text("", encoding="utf-8")
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": f"{tmp_path}:/usr/bin:/bin",
-            "GITHUB_OUTPUT": str(out_file),
-            "GH_ARGV_FILE": str(argv_file),
-            "GH_TOKEN": "fake",
-            "ACTION": "workflow_run",
-            "REPO": "owner/repo",
-            "HEAD_SHA": HEAD_SHA,
-            "PR": "42",
-            "RETRY_BASE_DELAY": "0",
-            "REVIEWS_JSON": str(reviews_json),
-            "HEAD_MSG": message,
-            "MAX_REVIEWS_PER_PR": max_reviews,
-            "MAX_DELTA_REVIEWS_PER_PR": "1",
-        },
-    )
+    with FakeRepo(tmp_path) as fake:
+        # Every page here holds one node, so a page size of one serves exactly
+        # the pages the test names.
+        assert {len(page) for page in reviews_pages} <= {1}, reviews_pages
+        fake.PAGE = 1
+        fake.reviews[42] = [node for page in reviews_pages for node in page]
+        fake.commit_messages[HEAD_SHA] = message
+        proc, outputs, _ = _decide(
+            fake,
+            tmp_path,
+            {
+                "ACTION": "workflow_run",
+                "HEAD_SHA": HEAD_SHA,
+                "MAX_REVIEWS_PER_PR": max_reviews,
+                "MAX_DELTA_REVIEWS_PER_PR": "1",
+            },
+        )
     assert proc.returncode == 0, proc.stderr
-    outputs = out_file.read_text(encoding="utf-8").splitlines()
     run = [ln.split("=", 1)[1] for ln in outputs if ln.startswith("run=")][0]
     decision = [ln for ln in proc.stdout.splitlines() if ln.startswith("decision:")][0]
     return run, decision
@@ -794,7 +712,7 @@ def test_an_unreadable_association_buys_no_read(tmp_path: Path) -> None:
         "workflow_run",
         message="[opus-review] x",
         review_states=("APPROVED",),
-        association='"',
+        association=None,
     )
     assert run == "false", proc.stdout
 
@@ -817,7 +735,7 @@ def test_an_unreadable_budget_is_refused_rather_than_compared(tmp_path: Path) ->
     that names no variable is 0 there. So an unvalidated typo would compare
     against 0 and silently review NEVER, with a green decide job and no notice."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin", "MAX_REVIEWS_PER_PR": "one"},
@@ -833,7 +751,7 @@ def test_a_leading_zero_budget_is_refused_rather_than_read_as_octal(
     digit: `[[ -lt ]]` errors and answers FALSE, so this script silently reviews
     nothing while the re-check, comparing the other way, reviews everything."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin", "MAX_REVIEWS_PER_PR": "08"},
@@ -847,7 +765,7 @@ def test_a_budget_past_the_arithmetic_range_is_refused(tmp_path: Path) -> None:
     false, so a budget past that range would review nothing while decide stayed
     green. The refusal is what keeps every admitted value comparable."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin", "MAX_REVIEWS_PER_PR": "9223372036854775808"},
@@ -872,7 +790,7 @@ def test_the_budget_must_be_passed_in(tmp_path: Path) -> None:
     """No default in the script: review.yaml's input owns the number, and a
     second default here is a copy that drifts out of sight of the caller."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={"PATH": "/usr/bin:/bin"},
@@ -1025,15 +943,7 @@ def test_the_caller_skip_set_also_reads_the_head_commits() -> None:
 def _auto_approval_marker() -> str:
     """The marker string out of the ONE definition the producer and the read
     share — never a literal copied into this test."""
-    lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
-    proc = subprocess.run(
-        ["bash", "-c", 'source "$1"; printf %s "$AUTO_APPROVAL_MARKER"', "_", str(lib)],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout, "the library must define AUTO_APPROVAL_MARKER"
-    return proc.stdout
+    return reviewer_marker("AUTO_APPROVAL_MARKER")
 
 
 def test_the_stand_in_approval_leaves_the_first_pass_owed(tmp_path: Path) -> None:
@@ -1070,25 +980,10 @@ PUSHED_SHA = "2222222222222222222222222222222222222222"
 
 
 def _coverage_body(head: str, *, read: str = "first") -> str:
-    """A review body as post-pr-review.sh leaves it, from the library's own
-    producer, so a stamp-format change reds here rather than passing."""
-    lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
-    return subprocess.run(
-        [
-            "bash",
-            "-c",
-            'set -euo pipefail; source "$1";'
-            ' printf "%s\\n" "$WHOLE_DIFF_READ_MARKER";'
-            ' coverage_stamp "$2" ba5eba5e 0e0e0e0e "$3" whole',
-            "_",
-            str(lib),
-            head,
-            read,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    """A review body as the poster leaves it, from the library's own producer,
+    so a stamp-format change reds here rather than passing."""
+    stamp = coverage_stamp(head, "ba5eba5e", "0e0e0e0e", read, "whole")
+    return f"{READ_MARKER}\n{stamp}\n"
 
 
 def _run_dispatch(
@@ -1101,64 +996,27 @@ def _run_dispatch(
     reviewed_sha: str = COVERED_SHA,
 ) -> tuple[str, str, str]:
     """Drive the real script on the dispatch arm. Returns (run, read, since)."""
-    # The NDJSON the shared read emits, written to a file rather than into the
-    # stub's source: a review body holds newlines, and embedding one in a
-    # `printf` argument would re-interpret them as the stub's own escapes.
-    nodes_file = tmp_path / "reviews.ndjson"
-    nodes_file.write_text(
-        "".join(
-            json.dumps(
-                {
-                    "state": "COMMENTED",
-                    "body": body,
-                    "submittedAt": f"2026-01-{n + 1:02d}T00:00:00Z",
-                    "reviewId": str(n + 1),
-                    "reviewedSha": reviewed_sha,
-                }
+    with FakeRepo(tmp_path) as fake:
+        for n, body in enumerate(review_bodies):
+            fake.add_review(
+                body=body,
+                submitted_at=f"2026-01-{n + 1:02d}T00:00:00Z",
+                commit=reviewed_sha,
+                review_id=n + 1,
             )
-            + "\n"
-            for n, body in enumerate(review_bodies)
-        ),
-        encoding="utf-8",
-    )
-    gh = tmp_path / "gh"
-    gh.write_text(
-        "#!/usr/bin/env bash\n"
-        'printf "%s\\n" "$*" >>"$GH_ARGV_FILE"\n'
-        'case "$*" in\n'
-        f'*headRefOid*) printf "%s\\n" "{live_head}" ;;\n'
-        f'*graphql*) cat "{nodes_file}" ;;\n'
-        "*) ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    out_file = tmp_path / "github_output"
-    out_file.write_text("", encoding="utf-8")
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": f"{tmp_path}:/usr/bin:/bin",
-            "GITHUB_OUTPUT": str(out_file),
-            "GH_ARGV_FILE": str(tmp_path / "gh_argv"),
-            "GH_TOKEN": "fake",
-            "ACTION": "dispatch",
-            "REPO": "owner/repo",
-            "PR": "42",
-            "RETRY_BASE_DELAY": "0",
-            "MAX_REVIEWS_PER_PR": max_reviews,
-            "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
-        },
-    )
+        fake.pulls[42] = {"head": {"sha": live_head, "ref": "a-branch"}}
+        proc, outputs, _ = _decide(
+            fake,
+            tmp_path,
+            {
+                "ACTION": "dispatch",
+                "MAX_REVIEWS_PER_PR": max_reviews,
+                "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
+            },
+        )
     assert proc.returncode == 0, proc.stderr
-    outputs = dict(
-        ln.split("=", 1)
-        for ln in out_file.read_text(encoding="utf-8").splitlines()
-        if "=" in ln
-    )
-    return outputs["run"], outputs["read"], outputs["since"]
+    values = dict(ln.split("=", 1) for ln in outputs if "=" in ln)
+    return values["run"], values["read"], values["since"]
 
 
 def test_a_dispatch_reads_the_pushes_since_the_covered_head(tmp_path: Path) -> None:

@@ -228,16 +228,25 @@ class _LocalGitHub:
     def response_headers(self, value: dict[str, str]) -> None:
         self._current.response_headers = value
 
+    #: False for a server that only Node's fetch calls. Node trusts the CA through
+    #: NODE_EXTRA_CA_CERTS on every platform, and needs no `gh` binary.
+    DRIVES_GH = True
+
+    @property
+    def headers(self):
+        """This thread's request headers."""
+        return getattr(self._current, "headers", {})
+
     def __init__(self, tmp_path: Path):
         # The one place every real-gh fixture passes through, so this refusal is
         # what keeps a darwin leg from reporting a TLS trust gap as a failure of
         # the script under test.
-        if sys.platform == "darwin":
+        if self.DRIVES_GH and sys.platform == "darwin":
             pytest.skip(DARWIN_GH_TLS_SKIP)
         # A host with no gh runs none of these tests, and a script under test
         # reads an absent gh as "no account" and takes its fallback — so an
         # unskipped test would assert a fallback it never exercised.
-        if shutil.which("gh") is None:
+        if self.DRIVES_GH and shutil.which("gh") is None:
             pytest.skip(NO_GH_BINARY_SKIP)
         self.requests: list[tuple[str, str]] = []
         self._current = threading.local()
@@ -802,6 +811,8 @@ class FakePrStatus(_IssueCommentStore, _LocalGitHub):
         if operation and operation.value == "PullRequestByNumber":
             self.operations.append("PullRequestByNumber")
             return 200, {"data": {"repository": {"pullRequest": self._pr_node()}}}
+        if operation and operation.value == "PullRequestReviewThreads":
+            operation = None
         # The thread walk is the one ANONYMOUS query here, so a name that reached
         # this arm is an operation nothing models.
         assert operation is None, (
@@ -820,6 +831,433 @@ class FakePrStatus(_IssueCommentStore, _LocalGitHub):
                 }
             }
         }
+
+
+def _connection(nodes: list, start: int, page: int) -> dict:
+    """One page of a GraphQL connection from index `start`."""
+    end = min(start + page, len(nodes))
+    more = end < len(nodes)
+    return {
+        "pageInfo": {"hasNextPage": more, "endCursor": str(end) if more else None},
+        "nodes": nodes[start:end],
+    }
+
+
+class FakeRepo(_LocalGitHub):
+    """One repository and its pull requests, for the reviewer's Node scripts.
+
+    It answers the REST and GraphQL reads and writes the reviewer makes, from
+    state a test sets. GraphQL is routed on the operation NAME, parsed as
+    GraphQL, and every connection pages by its own `after:` cursor. A query that
+    binds no cursor on a paged connection is refused, because it can never read
+    past page one.
+
+    `refuse(route, status)` makes one route answer an error; `flaky` makes the
+    first N requests of any route answer 502. `calls()` is every request as one
+    line, `METHOD /path?query k=v …`, with the JSON body flattened.
+    """
+
+    DRIVES_GH = False
+    #: Reviews and threads per GraphQL page.
+    PAGE = 100
+
+    def __init__(self, tmp_path: Path, *, repo: str = "owner/repo", pr: int = 42):
+        self.repo = repo
+        self.pr = pr
+        self.default_branch = "main"
+        #: GraphQL review nodes per PR, oldest first.
+        self.reviews: dict[int, list[dict]] = {}
+        #: When set, every review read after the first answers these instead.
+        self.reviews_after: dict[int, list[dict]] = {}
+        self._review_reads: dict[int, int] = {}
+        #: GraphQL review-thread PAGES per PR.
+        self.thread_pages: dict[int, list[list[dict]]] = {}
+        #: REST pull objects, merged over `_pull_defaults`.
+        self.pulls: dict[int, dict] = {}
+        self.files: dict[int, list[dict]] = {}
+        #: The diff media type's answer: text, or (status, message).
+        self.diffs: dict[int, object] = {}
+        self.commit_messages: dict[str, str] = {}
+        self.commit_pulls: dict[str, list[int]] = {}
+        #: `base...head` -> the compare payload.
+        self.compares: dict[str, dict] = {}
+        self.merge_queue: list[int] = []
+        #: The status-check rollup of a PR's head, in `gh pr view`'s flat shape.
+        self.rollups: dict[int, list[dict]] = {}
+        self.workflow_runs: list[dict] = []
+        self.run_jobs: dict[int, list[dict]] = {}
+        #: Requests remaining per token, for GET /rate_limit; a negative value
+        #: fails the probe itself.
+        self.quotas: dict[str, int] = {}
+        #: Every non-GET request's (method, path, body), in order.
+        self.posted: list[tuple[str, str, dict]] = []
+        self.refusals: dict[str, tuple[int, str]] = {}
+        self.flaky = 0
+        #: A hook a test sets to answer a write itself: (route, body) -> answer|None.
+        self.on_write = None
+        self._next_id = 9000
+        super().__init__(tmp_path)
+
+    # -- test-facing helpers -------------------------------------------------
+
+    def refuse(self, route: str, status: int = 502, message: str = "") -> None:
+        self.refusals[route] = (status, message or f"fake GitHub: {route} refused")
+
+    def add_review(
+        self,
+        *,
+        pr: int | None = None,
+        login: str = "github-actions",
+        state: str = "COMMENTED",
+        body: str = "Automated review.",
+        submitted_at: str = "2026-01-01T00:00:00Z",
+        commit: str = "abc123",
+        review_id: int = 4802416227,
+    ) -> None:
+        self.reviews.setdefault(pr or self.pr, []).append(
+            {
+                "author": {"login": login},
+                "state": state,
+                "body": body,
+                "submittedAt": submitted_at,
+                "fullDatabaseId": review_id,
+                "databaseId": review_id,
+                "commit": {"oid": commit},
+            }
+        )
+
+    def set_threads(self, threads: list[dict], *, pr: int | None = None) -> None:
+        self.thread_pages[pr or self.pr] = [threads]
+
+    def pull(self, pr: int | None = None) -> dict:
+        number = pr or self.pr
+        merged = {
+            "number": number,
+            "title": "a pull request",
+            "state": "open",
+            "draft": False,
+            "user": {"login": "pr-author", "type": "User"},
+            "author_association": "OWNER",
+            "labels": [],
+            "head": {"sha": "f" * 40, "ref": "a-branch"},
+            "base": {"sha": "b" * 40, "ref": "main"},
+            "body": "a description",
+            "changed_files": len(self.files.get(number, [])),
+        }
+        merged.update(self.pulls.get(number, {}))
+        return merged
+
+    def writes(self, route_path: str) -> list[dict]:
+        """The bodies of every write whose path ends with `route_path`."""
+        return [b for _, p, b in self.posted if p.endswith(route_path)]
+
+    def calls(self) -> list[str]:
+        lines = []
+        for method, path in self.requests:
+            lines.append(f"{method} {path}")
+        return lines
+
+    def write_lines(self) -> list[str]:
+        """Every write as `METHOD path k=v …`, with nested values as JSON."""
+        out = []
+        for method, path, body in self.posted:
+            fields = " ".join(
+                f"{k}={v if isinstance(v, str) else json.dumps(v)}"
+                for k, v in body.items()
+            )
+            out.append(f"{method} {path} {fields}".rstrip())
+        return out
+
+    # -- routing -------------------------------------------------------------
+
+    def _refused(self, route: str) -> tuple[int, object] | None:
+        if self.flaky > 0:
+            self.flaky -= 1
+            return 502, {"message": "fake GitHub: a transient outage"}
+        if route in self.refusals:
+            status, message = self.refusals[route]
+            return status, {"message": message}
+        return None
+
+    def _id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    def resolve(self, method: str, path: str, body: dict) -> tuple[int, object] | None:
+        if method == "POST" and path == "/api/graphql":
+            return self._graphql(body)
+        if path == "/api/v3/rate_limit":
+            token = self.headers.get("Authorization", "").removeprefix("token ")
+            left = self.quotas.get(token, 0)
+            if left < 0:
+                return 401, {"message": "Bad credentials"}
+            return 200, {
+                "resources": {
+                    "core": {"remaining": left},
+                    "graphql": {"remaining": left},
+                }
+            }
+        prefix = f"/api/v3/repos/{self.repo}"
+        if not path.startswith(prefix):
+            return None
+        rest = path[len(prefix) :]
+        for pattern, route, handler in self._rest_routes():
+            match = re.fullmatch(pattern, rest)
+            if match is None or not handler.__name__.startswith(method.lower()):
+                continue
+            refused = self._refused(route)
+            if refused is not None:
+                return refused
+            if method != "GET" and self.on_write is not None:
+                answer = self.on_write(route, body)
+                if answer is not None:
+                    return answer
+            if method != "GET":
+                self.posted.append((method, path, body))
+            return handler(match, body)
+        return None
+
+    def _rest_routes(self):
+        return [
+            (r"", "repo", self.get_repo),
+            (r"/pulls/(\d+)", "pull", self.get_pull),
+            (r"/pulls/(\d+)/files", "files", self.get_files),
+            (r"/pulls/(\d+)/reviews", "reviews_rest", self.get_reviews),
+            (r"/pulls/(\d+)/reviews", "review_post", self.post_review),
+            (r"/pulls/(\d+)/comments", "comment_post", self.post_comment),
+            (r"/issues/(\d+)/comments", "issue_comment", self.post_issue_comment),
+            (r"/pulls/(\d+)/reviews/(\d+)/dismissals", "dismiss", self.put_dismissal),
+            (r"/commits/([0-9A-Za-z]+)", "commit", self.get_commit),
+            (r"/commits/([0-9A-Za-z]+)/pulls", "commit_pulls", self.get_commit_pulls),
+            (r"/compare/(.+)", "compare", self.get_compare),
+            (r"/statuses/([0-9a-f]+)", "status", self.post_status),
+            (r"/actions/workflows/([^/]+)/runs", "runs", self.get_runs),
+            (r"/actions/runs/(\d+)/jobs", "jobs", self.get_jobs),
+            (r"/actions/workflows/([^/]+)/dispatches", "dispatch", self.post_dispatch),
+        ]
+
+    def get_repo(self, _m, _b):
+        return 200, {"full_name": self.repo, "default_branch": self.default_branch}
+
+    def get_pull(self, m, _b):
+        number = int(m.group(1))
+        if "diff" in self.headers.get("Accept", ""):
+            diff = self.diffs.get(number, "")
+            if isinstance(diff, tuple):
+                return diff[0], {"message": diff[1]}
+            return 200, diff.encode()
+        return 200, self.pull(number)
+
+    def get_files(self, m, _b):
+        path = f"/api/v3/repos/{self.repo}{m.string}"
+        return 200, self.paged(path, self.files.get(int(m.group(1)), []))
+
+    def get_reviews(self, m, _b):
+        number = int(m.group(1))
+        listed = [
+            {
+                "id": r["fullDatabaseId"],
+                "user": {"login": f"{r['author']['login']}[bot]"},
+                "state": r["state"],
+                "body": r["body"],
+                "submitted_at": r["submittedAt"],
+            }
+            for r in self.reviews.get(number, [])
+        ]
+        return 200, self.paged(f"/api/v3/repos/{self.repo}{m.string}", listed)
+
+    def post_review(self, m, body):
+        number = int(m.group(1))
+        rid = self._id()
+        self.add_review(
+            pr=number,
+            state={"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(
+                body.get("event", ""), "COMMENTED"
+            ),
+            body=body.get("body", ""),
+            submitted_at=f"2099-01-01T00:00:{len(self.posted) % 60:02d}Z",
+            commit=body.get("commit_id", self.pull(number)["head"]["sha"]),
+            review_id=rid,
+        )
+        return 200, {"id": rid, "state": "COMMENTED"}
+
+    def post_comment(self, _m, _b):
+        return 201, {"id": self._id()}
+
+    def post_issue_comment(self, m, _b):
+        cid = self._id()
+        return 201, {
+            "id": cid,
+            "html_url": f"https://github.example/{self.repo}/pull/{m.group(1)}#issuecomment-{cid}",
+        }
+
+    def put_dismissal(self, m, _b):
+        return 200, {"id": int(m.group(2)), "state": "DISMISSED"}
+
+    def get_commit(self, m, _b):
+        sha = m.group(1)
+        if sha not in self.commit_messages:
+            return 404, {"message": "No commit found for SHA: " + sha}
+        return 200, {"sha": sha, "commit": {"message": self.commit_messages[sha]}}
+
+    def get_commit_pulls(self, m, _b):
+        return 200, [{"number": n} for n in self.commit_pulls.get(m.group(1), [])]
+
+    def get_compare(self, m, _b):
+        key = m.group(1)
+        if key not in self.compares:
+            return 404, {"message": f"fake GitHub: no compare for {key}"}
+        return 200, self.compares[key]
+
+    def post_status(self, _m, _b):
+        return 201, {"id": self._id()}
+
+    def get_runs(self, _m, _b):
+        return 200, {
+            "total_count": len(self.workflow_runs),
+            "workflow_runs": self.workflow_runs,
+        }
+
+    def get_jobs(self, m, _b):
+        return 200, {"jobs": self.run_jobs.get(int(m.group(1)), [])}
+
+    def post_dispatch(self, _m, _b):
+        return 204, b""
+
+    def _graphql(self, body: dict) -> tuple[int, object]:
+        document = parse(body.get("query", ""))
+        [operation] = _operations(document)
+        name = operation.name.value if operation.name else ""
+        variables = body.get("variables", {})
+        routes = {
+            "PullRequestReviews": ("reviews", self._reviews_page),
+            "PullRequestReviewThreads": ("threads", self._threads_page),
+            "MergeQueueEntries": ("queue", self._queue_page),
+            "PullRequestRollup": ("rollup", self._rollup),
+        }
+        assert name in routes, f"fake GitHub: unmodelled GraphQL operation {name!r}"
+        route, answer = routes[name]
+        refused = self._refused(route)
+        if refused is not None:
+            return refused
+        return answer(document, variables)
+
+    def _cursor(self, document, variables: dict, connection: str) -> int | None:
+        cursor = _after_cursor(document, _fragments(document), variables, connection)
+        if cursor is _NO_CURSOR:
+            return None
+        return int(cursor or 0)
+
+    def _no_cursor(self, connection: str) -> tuple[int, object]:
+        return 200, {
+            "errors": [
+                {
+                    "message": f"fake GitHub: this query binds no `after:` on "
+                    f"{connection}, so it can never read past the first page"
+                }
+            ]
+        }
+
+    def _pr_data(self, number: int, inner: dict) -> tuple[int, object]:
+        return 200, {"data": {"repository": {"pullRequest": inner}}}
+
+    def _reviews_page(self, document, variables):
+        start = self._cursor(document, variables, "reviews")
+        if start is None:
+            return self._no_cursor("reviews")
+        number = int(variables["pr"])
+        if start == 0:
+            self._review_reads[number] = self._review_reads.get(number, 0) + 1
+        nodes = self.reviews.get(number, [])
+        if self._review_reads.get(number, 0) > 1 and number in self.reviews_after:
+            nodes = self.reviews_after[number]
+        return self._pr_data(number, {"reviews": _connection(nodes, start, self.PAGE)})
+
+    def _threads_page(self, document, variables):
+        start = self._cursor(document, variables, "reviewThreads")
+        if start is None:
+            return self._no_cursor("reviewThreads")
+        number = int(variables["pr"])
+        pages = self.thread_pages.get(number, [[]])
+        more = start + 1 < len(pages)
+        return self._pr_data(
+            number,
+            {
+                "reviewThreads": {
+                    "pageInfo": {
+                        "hasNextPage": more,
+                        "endCursor": str(start + 1) if more else None,
+                    },
+                    "nodes": pages[start] if start < len(pages) else [],
+                }
+            },
+        )
+
+    def _queue_page(self, document, variables):
+        start = self._cursor(document, variables, "entries")
+        if start is None:
+            return self._no_cursor("entries")
+        entries = [{"pullRequest": {"number": n}} for n in self.merge_queue]
+        return 200, {
+            "data": {
+                "repository": {
+                    "mergeQueue": {"entries": _connection(entries, start, self.PAGE)}
+                }
+            }
+        }
+
+    def _rollup(self, document, variables):
+        start = self._cursor(document, variables, "contexts")
+        if start is None:
+            return self._no_cursor("contexts")
+        number = int(variables["pr"])
+        pull = self.pull(number)
+        contexts = []
+        for row in self.rollups.get(number, []):
+            if row.get("__typename") == "StatusContext":
+                contexts.append(
+                    {
+                        "__typename": "StatusContext",
+                        "context": row["context"],
+                        "state": row.get("state"),
+                        "createdAt": row.get("startedAt"),
+                    }
+                )
+            else:
+                workflow = row.get("workflowName")
+                contexts.append(
+                    {
+                        "__typename": "CheckRun",
+                        "name": row.get("name"),
+                        "status": row.get("status"),
+                        "conclusion": row.get("conclusion"),
+                        "startedAt": row.get("startedAt"),
+                        "checkSuite": {
+                            "workflowRun": {"workflow": {"name": workflow}}
+                            if workflow
+                            else None
+                        },
+                    }
+                )
+        return self._pr_data(
+            number,
+            {
+                "state": pull["state"].upper(),
+                "isDraft": pull["draft"],
+                "headRefOid": pull["head"]["sha"],
+                "commits": {
+                    "nodes": [
+                        {
+                            "commit": {
+                                "statusCheckRollup": {
+                                    "contexts": _connection(contexts, start, self.PAGE)
+                                }
+                            }
+                        }
+                    ]
+                },
+            },
+        )
 
 
 def _handler_for(state: _LocalGitHub):
@@ -853,6 +1291,7 @@ def _handler_for(state: _LocalGitHub):
             # `resolve` is routed on the path alone, so a server that PAGES reads
             # its cursor from here rather than re-parsing the path everywhere.
             state.query = parse_qs(query)
+            state._current.headers = self.headers
             state.response_headers = {}
             self._send(*state.dispatch(self.command, path, self._body()))
 
