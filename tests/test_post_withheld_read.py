@@ -1,25 +1,25 @@
-"""post-withheld-read.sh records a read prepare withheld from an untrusted author.
+"""post-withheld-read.mjs records a read prepare withheld from an untrusted author.
 The review it posts is what review-findings-gate.sh holds the merge on, and what
 tells the pull request why. It posts one per pull request, not one per push.
 
-The real script and the real `gh` post to a localhost GitHub (FakeReviewPoster),
-so the REST paging and the reviewer-login match are the real ones.
+The real script posts to a localhost GitHub (FakeReviewPoster), so the REST
+paging and the reviewer-login match are the real ones.
 """
 
 import subprocess
 from pathlib import Path
 
 from tests._fake_github import FakeReviewPoster
-from tests._helpers import REPO_ROOT, reviewer_marker
+from tests._helpers import REPO_ROOT, node_binary, reviewer_marker
 
-SCRIPT = REPO_ROOT / ".github" / "reviewer" / "post-withheld-read.sh"
+SCRIPT = REPO_ROOT / ".github" / "reviewer" / "post-withheld-read.mjs"
 WITHHELD = reviewer_marker("READ_WITHHELD_MARKER")
 REASON = "The diff needs 9 read legs, and an author whose association is NONE may start at most 4.\n"
 
 
 def _run(github: FakeReviewPoster, pr_dir: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
