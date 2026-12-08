@@ -108,9 +108,8 @@ const ROLLUP_QUERY = `query PullRequestRollup($owner: String!, $name: String!, $
 }`;
 
 /**
- * The PR's state and every check and status on its head, in the flat shape `gh pr view --json
- * statusCheckRollup` gives: a status's `startedAt` is its createdAt, and a check names its
- * workflow as `workflowName`. Throws once the retry ladder is spent.
+ * The PR's state and every check and status on its head, as GraphQL returns them. Throws once the
+ * retry ladder is spent.
  */
 async function pullRequestRollup() {
   /** @type {any[]} */
@@ -133,25 +132,7 @@ async function pullRequestRollup() {
       throw new Error(`GraphQL: no pull request ${repo}#${pr} in the reply`);
     const contexts =
       pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
-    for (const c of contexts?.nodes ?? []) {
-      rollup.push(
-        c.__typename === "StatusContext"
-          ? {
-              __typename: c.__typename,
-              context: c.context,
-              state: c.state,
-              startedAt: c.createdAt,
-            }
-          : {
-              __typename: c.__typename,
-              name: c.name,
-              status: c.status,
-              conclusion: c.conclusion,
-              startedAt: c.startedAt,
-              workflowName: c.checkSuite?.workflowRun?.workflow?.name ?? "",
-            },
-      );
-    }
+    rollup.push(...(contexts?.nodes ?? []));
     if (!contexts?.pageInfo?.hasNextPage) break;
     endCursor = contexts.pageInfo.endCursor;
   }
@@ -165,8 +146,7 @@ async function pullRequestRollup() {
 
 /**
  * The checks that hold the read back, by name. The NEWEST run of each check decides (a cancelled
- * older run stays in the rollup), and an unstarted run (gh exports Go's zero time) counts as the
- * newest. A check no workflow produced is never merged with a same-named one. A check run must
+ * older run stays in the rollup), and an unstarted run (a null or zero time) counts as the newest. A check no workflow produced is never merged with a same-named one. A check run must
  * have COMPLETED as SUCCESS, NEUTRAL or SKIPPED, and a status must be SUCCESS. The review gate is
  * excluded: it is red exactly while this read is owed, so waiting would deadlock.
  * @param {any[]} rollup
@@ -175,19 +155,16 @@ function notReady(rollup) {
   /** @type {Map<string, any>} */
   const newestOf = new Map();
   const when = (/** @type {any} */ c) => {
-    const at = c.startedAt ?? "";
+    const at = c.startedAt ?? c.createdAt ?? "";
     return at === "" || at.startsWith("0001-") ? "9999" : at;
   };
   rollup.forEach((c, index) => {
     const name = c.name ?? c.context ?? "";
     if (name === gateContext) return;
-    const key = JSON.stringify([
-      c.__typename,
-      c.workflowName ? c.workflowName : index,
-      name,
-    ]);
+    const workflow = c.checkSuite?.workflowRun?.workflow?.name;
+    const key = JSON.stringify([c.__typename, workflow || index, name]);
     const held = newestOf.get(key);
-    // Among equal start times the later entry wins, as jq's max_by picks it.
+    // Among equal start times the later entry wins.
     if (held === undefined || when(c) >= when(held)) newestOf.set(key, c);
   });
   const red = [...newestOf.values()]

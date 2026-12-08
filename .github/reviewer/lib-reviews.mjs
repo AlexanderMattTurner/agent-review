@@ -5,8 +5,9 @@
 // a stale state as the live one, nor a fold that picks by array order instead of submittedAt.
 //
 // PROBLEM CLASS — two steps that answer one review question two ways. The trigger, the owed-read
-// re-check, the merge gate, the delta dispatcher, the poster, the input step and the hold-clear
-// approver all read the same reviews and threads, so each question has one function here.
+// re-check, the merge gate and the delta dispatcher read the same reviews and threads, so each
+// question has one function here. The poster, the input step and the two approvers are still bash
+// and read through lib/pr-reviews.bash and lib/review-threads.bash until they are ported.
 //
 // The markers come from lib/shared-names.json, the table post-pr-review.mjs writes them from.
 
@@ -60,7 +61,7 @@ export const READ_WITHHELD_MARKER = marker("read_withheld");
 export const HOLD_THREAD_MARKER = marker("hold_thread");
 export const AUTO_APPROVAL_MARKER = marker("automated_approval");
 export const COVERAGE_MARKER_PREFIX = marker("coverage_prefix");
-export const DELTA_READ_FINDING_MARKER = marker("delta_read_finding");
+const DELTA_READ_FINDING_MARKER = marker("delta_read_finding");
 const SEVERITY_MARKER_FORMAT = marker("severity_marker");
 
 /**
@@ -77,7 +78,7 @@ export function severityMarker(severity) {
  * login (a deleted account) becomes "", which never equals a real one.
  * @param {string | null | undefined} login
  */
-export function bareLogin(login) {
+function bareLogin(login) {
   return (login ?? "").toLowerCase().replace(/\[bot\]$/, "");
 }
 
@@ -89,10 +90,6 @@ export function splitRepo(repo) {
   const slash = repo.indexOf("/");
   return { owner: repo.slice(0, slash), name: repo.slice(slash + 1) };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Reviews
-// ---------------------------------------------------------------------------------------------
 
 const REVIEWS_QUERY = `query PullRequestReviews($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -190,21 +187,6 @@ export function coverageStamp(head, base, reviewer, read, scope) {
   return `${COVERAGE_MARKER_PREFIX}head=${head} base=${base} reviewer=${reviewer} read=${read} scope=${scope} -->`;
 }
 
-/**
- * The stamp for the coverage record the input step wrote.
- * @param {string} file  coverage.json
- */
-export function coverageStampOf(file) {
-  const c = JSON.parse(readFileSync(file, "utf8"));
-  return coverageStamp(
-    c.head ?? "",
-    c.base ?? "",
-    c.reviewer ?? "",
-    c.read ?? "first",
-    c.scope ?? "whole",
-  );
-}
-
 const STAMP = new RegExp(
   `${COVERAGE_MARKER_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}head=(?<head>[0-9a-f]+) base=(?<base>[0-9a-f]*) reviewer=(?<reviewer>[0-9a-f]*) read=(?<read>[a-z]+) scope=(?<scope>[^ ]+) -->`,
   "g",
@@ -217,17 +199,9 @@ const STAMP = new RegExp(
  * @param {string} body
  * @returns {{head: string, base: string, reviewer: string, read: string, scope: string} | null}
  */
-export function stampOf(body) {
-  const matches = [...(body ?? "").matchAll(STAMP)];
-  const last = matches.at(-1)?.groups;
-  if (!last) return null;
-  return {
-    head: last.head,
-    base: last.base,
-    reviewer: last.reviewer,
-    read: last.read,
-    scope: last.scope,
-  };
+function stampOf(body) {
+  const last = [...(body ?? "").matchAll(STAMP)].at(-1)?.groups;
+  return last ? { ...last } : null;
 }
 
 /**
@@ -383,12 +357,24 @@ export function realReviewerReviews(reviews, readsMarkedFrom) {
   );
 }
 
-// ---------------------------------------------------------------------------------------------
 // Budgets. A budget refuses every spelling that is not a plain whole number from 0 to 999:
 // review.yaml owns each number, and a value nobody can compare must not decide a paid read.
-// ---------------------------------------------------------------------------------------------
 
 const BUDGET = /^(?:0|[1-9]\d{0,2})$/;
+
+/**
+ * `value` as a budget, or refuse.
+ * @param {string} input  the review.yaml input that owns the number
+ * @param {string} value
+ */
+function budgetOf(input, value) {
+  if (!BUDGET.test(value)) {
+    refuse(
+      `${input} must be a whole number from 0 to 999 with no leading zero, not '${value}'`,
+    );
+  }
+  return Number(value);
+}
 
 /**
  * MAX_REVIEWS_PER_PR from the environment, or refuse. Required, with no default.
@@ -401,12 +387,7 @@ export function requireReviewBudget(env) {
       "MAX_REVIEWS_PER_PR: MAX_REVIEWS_PER_PR required — review.yaml passes its max-reviews-per-pr input",
     );
   }
-  if (!BUDGET.test(value)) {
-    refuse(
-      `max-reviews-per-pr must be a whole number from 0 to 999 with no leading zero, not '${value}'`,
-    );
-  }
-  return Number(value);
+  return budgetOf("max-reviews-per-pr", value);
 }
 
 /**
@@ -431,13 +412,7 @@ export function resolveDeltaReviewBudget(env) {
         ? ""
         : String(named);
   }
-  if (value === "") return null;
-  if (!BUDGET.test(value)) {
-    refuse(
-      `max-delta-reviews-per-pr must be a whole number from 0 to 999 with no leading zero, not '${value}'`,
-    );
-  }
-  return Number(value);
+  return value === "" ? null : budgetOf("max-delta-reviews-per-pr", value);
 }
 
 /**
@@ -495,10 +470,6 @@ export async function prAuthorFacts(gh, repo, pr) {
   };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Review threads
-// ---------------------------------------------------------------------------------------------
-
 // The node selection is the UNION of what the callers read, because one shared document is the
 // point. `resolvedBy` keeps the reviewer from settling its own hold, and `comments.totalCount`
 // tells a hold somebody answered from one resolved in silence. The root comment's
@@ -532,7 +503,7 @@ const THREADS_QUERY = `query PullRequestReviewThreads($owner: String!, $name: St
  * @param {number} [comments]
  * @returns {Promise<any[]>}
  */
-export async function readThreads(gh, repo, pr, comments = 1) {
+async function readThreads(gh, repo, pr, comments = 1) {
   return retry(`the review threads of ${repo}#${pr}`, () =>
     gh.graphqlNodes(
       THREADS_QUERY,
@@ -550,7 +521,7 @@ const rootOf = (thread) => thread.comments?.nodes?.[0] ?? {};
  * @param {any} thread
  * @param {string} login
  */
-export function rootIsReviewer(thread, login) {
+function rootIsReviewer(thread, login) {
   return bareLogin(rootOf(thread).author?.login) === bareLogin(login);
 }
 
@@ -599,7 +570,7 @@ export function threadCleared(thread, login) {
  * @param {"gating" | "delta_gating"} list
  * @returns {(body: string) => boolean}
  */
-export function gatingSeverityPredicate(configPath, list) {
+function gatingSeverityPredicate(configPath, list) {
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   const where = list === "gating" ? ".gating" : "(.delta_gating // .gating)";
   const severities =
@@ -663,38 +634,6 @@ export async function unresolvedGatingFindings(
 }
 
 /**
- * Open ONE file-level hold thread for a read that fell short. The gate holds on the summary
- * review's shortfall marker, never on this thread, so the thread carries no severity: a failed
- * raise leaves the merge held. It anchors to the PR's first changed file with subject_type=file,
- * because the concern is PR-wide and the reader needs only a RESOLVABLE thread.
- * @param {GitHub} gh
- * @param {{repo: string, pr: number | string, headSha: string}} target
- * @param {string} prose
- */
-export async function raiseShortfallHold(gh, { repo, pr, headSha }, prose) {
-  const files = await retry(`the first changed file of ${repo}#${pr}`, () =>
-    gh.rest("GET", `repos/${repo}/pulls/${pr}/files?per_page=1`),
-  );
-  const path = files[0]?.filename;
-  if (!path)
-    throw new Error(
-      `${repo}#${pr} lists no changed file to anchor the hold thread to`,
-    );
-  const body = `${prose}\n<sub>PR-wide hold: anchored to this file only to open a resolvable thread.</sub>\n\n${HOLD_THREAD_MARKER}\n`;
-  await retry(`the hold thread on ${repo}#${pr}`, () =>
-    gh.rest("POST", `repos/${repo}/pulls/${pr}/comments`, {
-      commit_id: headSha,
-      path,
-      subject_type: "file",
-      body,
-    }),
-  );
-  process.stderr.write(
-    `raised the reviewer's hold thread on ${path} (head ${headSha})\n`,
-  );
-}
-
-/**
  * True when somebody answered and resolved the shortfall's hold threads. INVARIANT — the override
  * needs one hold thread raised at or after `latest`, the newest shortfall review, which its own
  * thread follows, and every hold thread raised from `since` on must be cleared. So a newer
@@ -731,10 +670,6 @@ export async function shortfallHoldOverridden(
       .at(-1) ?? "";
   return newestHold >= latest && holds.every((h) => !h.holds);
 }
-
-// ---------------------------------------------------------------------------------------------
-// The skip set
-// ---------------------------------------------------------------------------------------------
 
 /**
  * The pull requests the CONSUMER'S reviewer skips, read from its environment. Validated here, so
