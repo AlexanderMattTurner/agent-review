@@ -23,7 +23,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SCRIPT = join(HERE, "stage-agent-logs.sh");
+const SCRIPT = join(HERE, "stage-agent-logs.mjs");
 
 // A stub standing in for redact-agent-logs.py. It honours the real contract —
 // masked output on success, and on failure NOTHING written plus a non-zero exit —
@@ -74,7 +74,7 @@ function fixture({ fail = false, noEngine = false } = {}) {
 }
 
 function run(fx, { logsPath = join(fx.root, "logs"), env = {} } = {}) {
-  return spawnSync("bash", [SCRIPT], {
+  return spawnSync(process.execPath, [SCRIPT], {
     encoding: "utf8",
     env: {
       ...process.env,
@@ -190,7 +190,7 @@ test("an empty LOGS_PATH publishes nothing and is not an error", () => {
 
 test("a missing required variable fails loud rather than staging silently", () => {
   const fx = fixture();
-  const res = spawnSync("bash", [SCRIPT], {
+  const res = spawnSync(process.execPath, [SCRIPT], {
     encoding: "utf8",
     env: { ...process.env, LOGS_PATH: "x", LOGS_OUT: fx.out },
   });

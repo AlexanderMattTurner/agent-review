@@ -671,7 +671,7 @@ jobs:
           PYTHON: ${{ inputs.log-redactor-python }}
         run: |
           mkdir -p "${LOGS_OUT}"
-          bash "${REVIEWER_DIR}/stage-agent-logs.sh"
+          node "${REVIEWER_DIR}/stage-agent-logs.mjs"
 
       - name: Publish the run's Claude logs
         if: always() && steps.stage_logs.outcome == 'success'
