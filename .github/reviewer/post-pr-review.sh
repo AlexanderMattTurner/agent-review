@@ -13,7 +13,7 @@
 # rejection therefore DEGRADES: each finding posts as its own comment, so a bad anchor costs one
 # finding, and the summary posts as a real COMMENT review, which is what records the read. Any
 # finding still refused is a reviewer defect: its text posts as a PR comment, one line naming
-# the loss goes to REVIEWER_SHORTFALL_FILE for report-reviewer-shortfall.sh, and the summary
+# the loss goes to REVIEWER_SHORTFALL_FILE for report-reviewer-shortfall.mjs, and the summary
 # carries UNPOSTED_FINDINGS_MARKER, on which review-findings-gate.sh holds the merge. A read that
 # fell short (findings refused, or files unread) also opens the hold thread a person may resolve.
 #
@@ -50,7 +50,7 @@ COVERAGE_STAMP="$(coverage_stamp_of "$COVERAGE_FILE")"
 # What the summary review carries to record the read. A sharded read that lost a leg
 # (merge-shard-reviews.mjs wrote INCOMPLETE_FILE) carries neither the read marker nor
 # the coverage stamp, so it spends no budget and claims no head, and the next push
-# buys a whole read. report-reviewer-shortfall.sh names the files no leg read, and
+# buys a whole read. report-reviewer-shortfall.mjs names the files no leg read, and
 # the merge gate holds on the marker until a complete read.
 INCOMPLETE_FILE="${PR_INPUT_DIR}/incomplete-read.txt"
 READ_STAMP="${WHOLE_DIFF_READ_MARKER}"$'\n'"${COVERAGE_STAMP}"
@@ -234,7 +234,7 @@ post_review_comment_by_comment() {
     salvage_links=""
   rm -rf "$salvage_dir"
 
-  # One line for report-reviewer-shortfall.sh. ANY lost finding is reported — which severities
+  # One line for report-reviewer-shortfall.mjs. ANY lost finding is reported — which severities
   # gate is review-findings-gate.sh's question, and re-deciding it here would be a second copy of
   # that predicate, free to disagree with it.
   if ((failed > 0)); then

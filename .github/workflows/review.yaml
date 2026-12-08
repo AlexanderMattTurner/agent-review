@@ -808,7 +808,7 @@ jobs:
           FOLD_OUTCOME: ${{ steps.fold.outcome }}
           POST_OUTCOME: ${{ steps.post.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash "${REVIEWER_DIR}/report-reviewer-shortfall.sh"
+        run: node "${REVIEWER_DIR}/report-reviewer-shortfall.mjs"
 
       - &gate-repost
         name: Re-evaluate the caller's merge gate on the LIVE head

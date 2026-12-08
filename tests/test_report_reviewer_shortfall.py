@@ -1,11 +1,11 @@
-"""Behavioral tests for .github/reviewer/report-reviewer-shortfall.sh — the step
+"""Behavioral tests for .github/reviewer/report-reviewer-shortfall.mjs — the step
 that turns every way the reviewer fell short on a run into ONE message, posted
 as a comment on the caller's reviewer-defect issue, or written to the job
 summary and a warning when no issue is named. The merge gate holds the pull
 request on its own, from the shortfall marker on the posted review.
 
-The real script runs against a fake `gh` on PATH that records each call and the
-comment body it was handed, and can refuse the post.
+The real script runs against a localhost GitHub that records each request and
+the comment body it was handed, and can refuse the post.
 """
 
 import subprocess
@@ -13,20 +13,15 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT
+from tests._fake_github import FakePrStatus
+from tests._helpers import REPO_ROOT, node_binary
 
-SCRIPT = REPO_ROOT / ".github" / "reviewer" / "report-reviewer-shortfall.sh"
+SCRIPT = REPO_ROOT / ".github" / "reviewer" / "report-reviewer-shortfall.mjs"
 HEAD_SHA = "cafef00dcafef00dcafef00dcafef00dcafef00d"
 RUN_URL = "https://github.com/owner/repo/actions/runs/42"
-
-_FAKE_GH = """#!/usr/bin/env bash
-echo "$*" >>"$FAKE_GH_CALLS"
-if [[ -n "${FAKE_GH_REFUSE:-}" ]]; then echo "HTTP 403: Resource not accessible" >&2; exit 1; fi
-for arg in "$@"; do
-  if [[ "$arg" == body=@* ]]; then cp "${arg#body=@}" "$FAKE_GH_BODY"; fi
-done
-echo "https://github.com/owner/repo/issues/7#issuecomment-1"
-"""
+# The defect issue the tests name. The fake's comment store answers one issue
+# number, so the fake's PR number is this issue's.
+ISSUE = 7
 
 
 def _run(
@@ -39,10 +34,8 @@ def _run(
     incomplete: str = "",
     shortfall: str = "",
 ) -> tuple[subprocess.CompletedProcess, list[str], str, str]:
-    """Run the script; return (proc, gh calls, posted body, job summary)."""
-    gh = tmp_path / "gh"
-    gh.write_text(_FAKE_GH, encoding="utf-8")
-    gh.chmod(0o755)
+    """Run the script; return (proc, requests as "METHOD path", posted body,
+    job summary)."""
     pr_dir = tmp_path / "pr-input"
     pr_dir.mkdir()
     if incomplete:
@@ -50,33 +43,37 @@ def _run(
     shortfall_file = tmp_path / "shortfalls.txt"
     if shortfall:
         shortfall_file.write_text(shortfall, encoding="utf-8")
-    calls, body, summary = (tmp_path / n for n in ("calls", "body", "summary"))
-    env = {
-        "PATH": f"{tmp_path}:/usr/bin:/bin",
-        "GH_REPO": "owner/repo",
-        "PR": "12",
-        "HEAD_SHA": HEAD_SHA,
-        "RUN_URL": RUN_URL,
-        "PR_INPUT_DIR": str(pr_dir),
-        "REVIEWER_SHORTFALL_FILE": str(shortfall_file),
-        "REVIEWER_DEFECT_ISSUE": issue,
-        "READ_RESULT": "failure",
-        "FOLD_OUTCOME": fold,
-        "POST_OUTCOME": post,
-        "GITHUB_STEP_SUMMARY": str(summary),
-        "RETRY_MAX": "1",
-        "FAKE_GH_CALLS": str(calls),
-        "FAKE_GH_BODY": str(body),
-        **({"FAKE_GH_REFUSE": "1"} if refuse else {}),
-    }
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False
-    )
-
-    def read(path: Path) -> str:
-        return path.read_text(encoding="utf-8") if path.exists() else ""
-
-    return proc, read(calls).splitlines(), read(body), read(summary)
+    summary = tmp_path / "summary"
+    with FakePrStatus(tmp_path, pr=ISSUE) as github:
+        if refuse:
+            github.rest_refusal = "Resource not accessible by integration"
+        env = {
+            **github.env,
+            "GH_REPO": "owner/repo",
+            "PR": "12",
+            "HEAD_SHA": HEAD_SHA,
+            "RUN_URL": RUN_URL,
+            "PR_INPUT_DIR": str(pr_dir),
+            "REVIEWER_SHORTFALL_FILE": str(shortfall_file),
+            "REVIEWER_DEFECT_ISSUE": issue,
+            "READ_RESULT": "failure",
+            "FOLD_OUTCOME": fold,
+            "POST_OUTCOME": post,
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RETRY_MAX": "1",
+        }
+        proc = subprocess.run(
+            [node_binary(), str(SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = [f"{method} {path}" for method, path in github.requests]
+        bodies = github.bodies()
+    body = bodies[0] if bodies else ""
+    text = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    return proc, calls, body, text
 
 
 def test_a_run_that_fell_short_nowhere_reports_nothing(tmp_path: Path) -> None:
@@ -99,8 +96,7 @@ def test_every_shortfall_lands_in_one_comment_on_the_named_issue(
         shortfall="1 of 2 findings could not be posted as review threads\n",
     )
     assert proc.returncode == 0, proc.stderr
-    assert len(calls) == 1
-    assert "-X POST repos/owner/repo/issues/7/comments" in calls[0]
+    assert calls == ["POST /api/v3/repos/owner/repo/issues/7/comments"]
     assert "owner/repo#12" in body
     assert HEAD_SHA in body
     assert RUN_URL in body

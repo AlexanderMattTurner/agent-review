@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT
+from tests._helpers import REPO_ROOT, node_binary
 
 SCRIPTS = REPO_ROOT / ".github" / "scripts"
 # The vendored first-pass reviewer, which the reusable review.yaml runs.
@@ -55,7 +55,7 @@ CASES = [
 REVIEWER_CASES = [
     ("prepare-pr-review-input.sh", ["PR", "PR_INPUT_DIR"]),
     ("post-pr-review.sh", ["PR", "GH_REPO", "PR_INPUT_DIR"]),
-    ("report-reviewer-shortfall.sh", ["GH_REPO", "PR", "HEAD_SHA", "RUN_URL"]),
+    ("report-reviewer-shortfall.mjs", ["GH_REPO", "PR", "HEAD_SHA", "RUN_URL"]),
 ]
 
 
@@ -63,8 +63,10 @@ def _assert_refuses_without_env(
     path: Path, script: str, required_vars: list[str], cwd: Path
 ) -> None:
     # Run with all required vars scrubbed so the script's `${VAR:?…}` guard (or,
-    # for a Python script, its bare `os.environ[...]` lookup) fires.
-    interpreter = [sys.executable] if script.endswith(".py") else ["bash"]
+    # for a Python script, its bare `os.environ[...]` lookup, or, for a Node
+    # script, its requireEnv) fires.
+    interpreters = {".py": [sys.executable], ".mjs": [node_binary()]}
+    interpreter = interpreters.get(path.suffix, ["bash"])
     env = {"PATH": "/usr/bin:/bin"}
     result = subprocess.run(
         [*interpreter, str(path)],

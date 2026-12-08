@@ -149,7 +149,7 @@ def _assert_one_hold(github: FakeReviewPoster) -> dict:
 
 
 def _shortfall(pr_dir: Path) -> str:
-    """What post-pr-review.sh handed report-reviewer-shortfall.sh."""
+    """What post-pr-review.sh handed report-reviewer-shortfall.mjs."""
     path = pr_dir / "shortfalls.txt"
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
