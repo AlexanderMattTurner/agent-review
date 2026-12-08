@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body with a behavioral suite: the suite runs the real
-#   script as `bash <script>` against stubbed CLIs on PATH, so the branches are asserted but
-#   no run is ever traced.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Fetch the untrusted PR diff + metadata and run them through the
 # agent-sanitizer (sanitize-pr-input.mjs) BEFORE the review agent sees them.
 # The agent reads only the sanitized files this writes, never the raw
@@ -13,17 +11,9 @@
 # from a git fetch of the merge base and the head instead, then routed by size
 # like any other.
 #
-# A READ=delta run covers the pushes after SINCE, which an earlier review already
-# read: the compare API names those files and the diff is narrowed to them. A
-# rebase or a force-push leaves SINCE off the head's history, so compare reports
-# `diverged` and the whole diff is read instead — the one disposition that cannot
-# claim coverage it does not have.
-#
-# An author outside the repository may start at most MAX_UNTRUSTED_READ_LEGS read
-# legs. A diff that needs more is WITHHELD until a trusted person adds REVIEW_LABEL.
-#
-# ROOT_CAUSE_EVIDENCE=true (optional) also writes $PR_INPUT_DIR/evidence.md, the
-# sanitized output of build-review-evidence.py, beside the files listed below.
+# A READ=delta run covers only the pushes after SINCE. An author outside the
+# repository may start at most MAX_UNTRUSTED_READ_LEGS read legs.
+# ROOT_CAUSE_EVIDENCE=true (optional) also writes $PR_INPUT_DIR/evidence.md.
 #
 # Requires: gh authenticated (GH_TOKEN/GH_REPO), node + `pnpm install` done.
 # Env: PR, PR_INPUT_DIR, HEAD_SHA, MAX_UNTRUSTED_READ_LEGS; READ (first|delta,
@@ -36,10 +26,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Every `gh` read below is one GitHub API call away from a 5xx, and this script is the
-# producing step of the required `Review findings resolved` gate: one transient fault
-# reds that gate and blocks the PR until a human re-runs the workflow. An `HTTP 504` from
-# api.github.com/graphql on a `gh pr view` is the observed shape.
+# Every `gh` read below retries: one transient 5xx here reds the required gate.
 # shellcheck source=.github/reviewer/lib-ci-retry.sh disable=SC1091
 source "$here/lib-ci-retry.sh"
 # shellcheck source=.github/reviewer/lib/review-threads.bash disable=SC1091
@@ -50,27 +37,20 @@ source "$here/lib/pr-reviews.bash"
 : "${PR:?PR number required}"
 : "${PR_INPUT_DIR:?PR_INPUT_DIR required}"
 : "${GH_REPO:?GH_REPO required — owner/name for the review-thread read}"
-# The head this run was dispatched for. Every coverage claim below names it, so a
-# run that cannot say which commit it read must not run at all.
 : "${HEAD_SHA:?HEAD_SHA required — the head this read covers}"
 READ="${READ:-first}"
 SINCE="${SINCE:-}"
 REVIEWER_SHA="${REVIEWER_SHA:-}"
 
-# The single-context cap. A diff line costs about 13.6 tokens, so 12k lines is roughly
-# 163k tokens against a 200k window. The review job checks out the BASE only, so diff.txt
-# is the sole source of the PR's changes — a reviewer that overruns cannot reconstruct
-# them from the trusted tree.
+# The single-context cap: about 13.6 tokens a line, so 12k lines is roughly 163k
+# tokens against a 200k window.
 MAX_DIFF_LINES="${MAX_DIFF_LINES:-12000}"
 # The legs run in parallel, so the review's wall-clock is one leg's read; a
 # smaller shard trades that for a finding likelier to fall across a boundary.
 SHARD_MAX_LINES="${SHARD_MAX_LINES:-4000}"
-# GitHub runs at most 256 jobs from one matrix. A diff that needs more shards gets
-# larger shards rather than an unread remainder: shard-pr-diff.py grows each one.
+# GitHub runs at most 256 jobs from one matrix; past that, shards grow instead.
 MAX_SHARDS="${MAX_SHARDS:-256}"
-# Required, with no default here: review.yaml's `max-untrusted-read-legs` input owns
-# the number, and a second default in this script is a copy that drifts. The pattern
-# refuses a leading zero, which bash arithmetic reads as octal.
+# Required: review.yaml's input owns the number. A leading zero would read as octal.
 MAX_UNTRUSTED_READ_LEGS="${MAX_UNTRUSTED_READ_LEGS:?MAX_UNTRUSTED_READ_LEGS required — review.yaml passes its max-untrusted-read-legs input}"
 [[ "$MAX_UNTRUSTED_READ_LEGS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || {
   echo "max-untrusted-read-legs must be a whole number from 0 to 999 with no leading zero, not '$MAX_UNTRUSTED_READ_LEGS'" >&2
@@ -98,18 +78,13 @@ sanitizer_crash="$(mktemp)"
 evidence_raw="$(mktemp)"
 trap 'rm -f "$raw_diff" "$gh_err" "$meta_pr" "$meta_pages" "$meta_raw" "$meta_threads" "$sanitizer_crash" "$evidence_raw"' EXIT
 
-# `gh pr diff` asks for the REST diff media type, which GitHub refuses with HTTP
-# 406 above 300 CHANGED FILES, and for a diff too large to render. Both are
-# GitHub's ANSWER about this PR, which re-running only reproduces, so they exit 3
-# and the retry below excludes them. `gh` exits 1 for every other refusal, a 5xx
-# blip included, and those stay retried and then red.
+# GitHub refuses `gh pr diff` above 300 CHANGED FILES or for a diff too large to
+# render. That is an ANSWER, not a blip, so it exits 3, which the retry excludes.
 gh_pr_diff_once() {
   # `--allow-escape-sequences` is safe here: these bytes reach only the
   # sanitizer below, never a real terminal.
   gh pr diff "$PR" --allow-escape-sequences 2>"$gh_err" && return 0
-  # Echoed per attempt, not once at the end: a retry that eventually succeeds
-  # would otherwise leave the job log with the ci-retry counter and no trace of
-  # WHAT GitHub answered, which is the one thing a later reader needs.
+  # Echoed per attempt, so a retry that succeeds still logs WHAT GitHub answered.
   cat "$gh_err" >&2
   grep -qiE 'exceeded the maximum number of|too_large' "$gh_err" && return 3
   return 1
@@ -147,11 +122,8 @@ fetch_whole_pr_diff() {
 
 fetch_whole_pr_diff "$raw_diff"
 
-# The head, re-read AFTER the diff fetch. A push inside the fetch window would
-# otherwise be stamped as covered by a read that never saw it, which is the one
-# error this whole record exists to prevent — every later reader trusts the stamp.
-# The base comes from the same call, so the record names what the diff was taken
-# against.
+# The head, re-read AFTER the diff fetch, so a push inside the fetch window is
+# never stamped as covered by a read that never saw it.
 pr_state="$(retry_stdout gh pr view "$PR" --json headRefOid,baseRefOid)"
 live_head="$(jq -r '.headRefOid // ""' <<<"$pr_state")"
 base_sha="$(jq -r '.baseRefOid // ""' <<<"$pr_state")"
@@ -194,30 +166,18 @@ sanitize_into() {
   fi
 }
 
-# The caller's own elider, run BEFORE the sanitizer, whose cost is per byte: a
-# 14.7 MB diff that was 97% generated output spent 29 minutes there and hit the
-# review job's 30-minute timeout, so no review posted. ELIDE_COMMAND names a
-# command in the CALLER's checkout; it reads the raw diff at $1 and rewrites it
-# in place. An empty ELIDE_COMMAND elides nothing, which reviews the whole diff.
+# The caller's own elider, run BEFORE the sanitizer, whose cost is per byte.
+# ELIDE_COMMAND is a command LINE in the CALLER's checkout that rewrites the raw
+# diff at `$1` in place; it is never word-split, which would drop its quoting.
 if [[ -n "${ELIDE_COMMAND:-}" ]]; then
-  # Run as a command LINE with the diff as `$1`, never word-split: splitting drops
-  # the caller's own quoting, and appending the path silently ignores a command that
-  # names `$1` in the middle of its arguments.
   bash -c "$ELIDE_COMMAND" -- "$raw_diff"
 fi
 
 sanitize_into diff "${PR_INPUT_DIR}/diff.txt" "${PR_INPUT_DIR}/diff.report.txt" <"$raw_diff"
 
-# A delta read covers the pushes after SINCE. GitHub's compare API is the
-# authority on which files those pushes touched, and the narrowing runs on the
-# SANITIZED diff, so a shard of it is still a slice of the bytes a whole read
-# would have shown the model.
-#
-# `ahead` is the only status that licenses a narrowed read: it says SINCE is on
-# this head's history, so everything before it is what the earlier review saw. A
-# rebase or a force-push answers `diverged`, where no commit range describes the
-# change, and a compare of 300 files is GitHub's own page limit rather than the
-# whole set. Both read the WHOLE diff again, and the stamp below says so.
+# A delta read narrows the SANITIZED diff to the files the compare API says the
+# pushes after SINCE touched. Only `ahead` licenses that: a rebase answers
+# `diverged`, and 300 files is GitHub's page limit. Both read the WHOLE diff again.
 COVERAGE_SCOPE=whole
 if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
   compare_rc=0
@@ -234,11 +194,8 @@ if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
     jq -r '.files[]? | .filename' <<<"$compare" >"$changed_paths"
     python3 "$here/narrow-diff-to-paths.py" \
       --diff "${PR_INPUT_DIR}/diff.txt" --paths "$changed_paths" --out "$narrowed"
-    # A narrowing that kept no file is NOT a delta of those commits. A revert
-    # reaches this: compare names the reverted file, and the base...head diff has
-    # no section for it, because it is in neither end. Keeping the empty result
-    # would hand the model nothing and stamp `since:` over it, which spends the
-    # accumulated budget and reports the pushes as read. Read the whole diff.
+    # A narrowing that kept no file (a revert) would stamp `since:` over an empty
+    # read and report the pushes as read, so read the whole diff instead.
     if grep -q '^diff --git ' "$narrowed"; then
       mv "$narrowed" "${PR_INPUT_DIR}/diff.txt"
       COVERAGE_SCOPE="since:${SINCE}"
@@ -252,25 +209,19 @@ if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
   fi
 fi
 
-# The coverage record every later reader trusts: which commits this read covered,
-# which budget paid for it, and which reviewer commit did the reading. It is
-# stamped onto the posted review body, and it is what tells the agent whether its
-# diff.txt is the whole pull request or only the pushes after an earlier read.
+# The coverage record every later reader trusts, stamped onto the posted review.
 jq -n --arg head "$HEAD_SHA" --arg base "$base_sha" --arg reviewer "$REVIEWER_SHA" \
   --arg read "$READ" --arg scope "$COVERAGE_SCOPE" --arg since "$SINCE" \
   '{head: $head, base: $base, reviewer: $reviewer, read: $read, scope: $scope, since: $since}' \
   >"${PR_INPUT_DIR}/coverage.json"
 
-# The base tree's OTHER mentions of the identifiers this diff changes, so a
-# sibling caller of a changed contract is in front of the model rather than one
-# grep away. The workspace is the caller's trusted default branch, so this reads
-# no PR-authored content and needs no sanitizer pass.
+# The base tree's OTHER mentions of the identifiers this diff changes. The
+# workspace is the trusted default branch, so this needs no sanitizer pass.
 python3 "$here/build-review-context.py" \
   --diff "${PR_INPUT_DIR}/diff.txt" --out "${PR_INPUT_DIR}/context.txt" --repo-dir .
 
-# Earlier fixes, copies and open PRs for the property read. The file quotes PR
-# text, so it takes the sanitizer pass. It is advisory: a builder that dies
-# leaves a file saying so, never a red prepare job.
+# Advisory evidence that quotes PR text, so it takes the sanitizer pass. A builder
+# that dies leaves a file saying so, never a red prepare job.
 if [[ "${ROOT_CAUSE_EVIDENCE:-false}" == true ]]; then
   if ! python3 "$here/build-review-evidence.py" --pr "$PR" --head "$HEAD_SHA" --out "$evidence_raw"; then
     echo "::warning::build-review-evidence.py failed, so every evidence section is not known" >&2
@@ -285,23 +236,14 @@ fi
 diff_lines="$(wc -l <"${PR_INPUT_DIR}/diff.txt" | tr -d '[:space:]')"
 emit_output "diff_lines=$diff_lines"
 
-# meta.txt names the paths the diff contains: the reviewer reads both halves and must not
-# find them disagreeing. The files API stops at 3000 entries, so `changedFiles` rides along
-# and says when the list is shorter than the diff. gh refuses `--jq` alongside `--slurp`, so the projection is a
-# separate jq. Both payloads go to FILES, not jq's argv: `--argjson` puts the whole value
-# on the command line, and a wide PR's files payload dies with E2BIG above roughly 2 MB —
-# exactly the PRs the files-API fallback serves. `--slurpfile` wraps each in an array.
+# The files API stops at 3000 entries, so `changedFiles` says when the list is
+# short. The payloads go to FILES, not jq's argv, which dies with E2BIG at ~2 MB.
 retry_stdout gh pr view "$PR" --json title,body,author,baseRefName,changedFiles >"$meta_pr"
 retry_stdout gh api --paginate --slurp "repos/{owner}/{repo}/pulls/${PR}/files" >"$meta_pages"
-# The RESOLVED review threads, so the reviewer can judge a gap a thread named and its
-# resolution left in place. They are as untrusted as the body and take the same sanitizer pass.
+# The RESOLVED review threads, as untrusted as the body.
 fetch_review_threads "${GH_REPO%%/*}" "${GH_REPO#*/}" "$PR" \
   '[.[] | select(.isResolved) | {path, line, comments: [.comments.nodes[] | {author: .author.login, body}]}]' 20 |
   jq -s 'add // []' >"$meta_threads"
-# Per-file churn stays in the projection: a reviewer sizes a change by it and uses it to
-# find the hunk that dominates the diff. `status` keeps the REST spelling rather than
-# mapping to the GraphQL `changeType` enum, which would invent values GitHub never emits
-# for the members that do not correspond.
 jq -n --slurpfile pr "$meta_pr" --slurpfile pages "$meta_pages" --slurpfile threads "$meta_threads" \
   '$pr[0] + {resolved_threads: $threads[0], files: [$pages[0][][] | {path: .filename, additions, deletions, status}]}' >"$meta_raw"
 sanitize_into metadata "${PR_INPUT_DIR}/meta.txt" "${PR_INPUT_DIR}/meta.report.txt" <"$meta_raw"
@@ -328,12 +270,9 @@ if [[ -s "$report" ]]; then
 fi
 
 # PROBLEM CLASS — an author outside the repository spending the caller's credentials.
-# A fork's pull request gets a read under pull_request_target, and no size skips the
-# read, so one huge pull request would start up to 256 parallel legs on the caller's
-# top model. INVARIANT — this refusal bounds that spend: past MAX_UNTRUSTED_READ_LEGS,
-# an author GitHub does not name OWNER, MEMBER or COLLABORATOR gets no read until the
-# pull request carries REVIEW_LABEL, which only a person with triage access can add.
-# The read job then never starts, and post records the withheld read the gate holds on.
+# INVARIANT — this refusal bounds that spend: past MAX_UNTRUSTED_READ_LEGS, an
+# untrusted author gets no read until the pull request carries REVIEW_LABEL, which
+# only a person with triage access can add. The gate holds on the withheld read.
 withhold_untrusted_fan_out() {
   local legs="$1" facts association
   if ((legs <= MAX_UNTRUSTED_READ_LEGS)); then
@@ -353,8 +292,6 @@ withhold_untrusted_fan_out() {
   echo "withheld the read: ${legs} legs for an author whose association is ${association:-unknown}, over the cap of ${MAX_UNTRUSTED_READ_LEGS}" >&2
 }
 
-# Size routing happens AFTER sanitization and elision, so the shards are slices
-# of exactly what the reviewer would otherwise have read.
 if ((diff_lines <= MAX_DIFF_LINES)); then
   emit_output "sharded=false"
   withhold_untrusted_fan_out 1

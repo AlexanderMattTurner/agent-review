@@ -10,62 +10,20 @@
 #   (d) no read fell short — files went unread, findings could not be posted as
 #       threads, or the read was withheld — unless a later complete read made up
 #       for it, or somebody replied to the hold thread and resolved it.
-# Resolving the last gating thread is what flips the gate — there is no approval
-# to mint, no sticky verdict to supersede, and no state beyond what the pull
-# request itself shows.
 #
 # PROBLEM CLASS — auto-merge landing a pull request past the reviewer. The cheap
-# checks finish in about ninety seconds while a model review takes minutes, so a
-# pull request gated only on those merges before the reviewer has read it, and
-# the findings arrive on a merged pull request. Clause (a) closes that window.
+# checks finish in about ninety seconds while a model review takes minutes.
 #
-# Clause (a) is PR-SCOPED, not head-scoped, and that is load-bearing. The
-# reviewer does not read every push (decide-pr-review-trigger.sh answers
-# run=false for a plain `synchronize`), so a head-scoped clause would hold a
-# reviewed pull request at unreviewed forever the moment a push produced a head
-# nothing will review.
+# Clause (a) is PR-SCOPED, not head-scoped: the reviewer does not read every
+# push, so a head-scoped clause would hold a reviewed pull request forever.
+# Clause (c) says so OUT LOUD from the coverage stamp, while an accumulated read
+# is still owed; it is OFF when no delta budget is configured. A DISMISSED review
+# counts as a read: a hold sweeper dismisses CHANGES_REQUESTED to clear a hold,
+# and a dismissal moves no thread. The SKIP SET (lib/review-skip-set.bash) is
+# clause (a)'s complement; clause (b) still runs for it. Clause (d) derives from
+# the summary review's markers, never the hold thread, so a failed raise holds.
 #
-# Clause (c) is what says so OUT LOUD. The reviews carry a coverage stamp naming
-# the commit each read covered, so a head past it is one nobody has read — and
-# while an accumulated read is still owed, this gate says that rather than
-# greening on a review of older code. Once that budget is spent the verdict is
-# green again, because no further read is coming, and the description says which
-# commit the reading stopped at instead of claiming the head was read. The clause
-# is OFF for a caller that passes no MAX_DELTA_REVIEWS_PER_PR and whose severity
-# SSOT names no `max_delta_reviews_per_pr`: such a caller runs no accumulated
-# read, so no head can be waiting for one.
-#
-# A DISMISSED review counts as a read, because a dismissal retracts the HOLD and
-# not the reading. A consumer's hold sweeper dismisses the reviewer's
-# CHANGES_REQUESTED on the routine path — GitHub refuses approvals from an
-# Actions token, so dismissal is how a cleared hold gets cleared. Dropping it
-# would turn that clearing into a permanent `pending` on every reviewed pull
-# request. Clause (b) is the merge lever, and a dismissal moves none of its
-# threads.
-#
-# The SKIP SET is clause (a)'s explicit complement. The reviewer reads no
-# bot-authored, chore, style or release pull request, so no review of one ever
-# arrives and a bare "wait for the first review" holds every Dependabot and
-# every machine-cut release at pending forever. lib/review-skip-set.bash is the
-# one definition of that set. Clause (b) still runs: the review label takes a
-# pull request back out of the set, and any finding it then collects gates as
-# usual.
-#
-# Clause (d) is what keeps a partly read pull request from merging. A shortfall
-# is a reviewer defect, so the post job also reports it on reviewer-defect-issue,
-# but the merge waits either way: a gate that judged only the findings it has
-# would green code nobody read. review_shortfalls (lib/pr-reviews.bash) derives
-# it from the summary review's markers, never from the hold thread, so a hold
-# thread that failed to post leaves the merge held rather than clear.
-#
-# WHICH THREADS GATE comes from the SEVERITY_CONFIG the CONSUMER passes — the
-# same file its reviewer stamps each finding from. A thread holds the merge when
-# its root comment carries a gating severity's hidden `<!-- severity: … -->`
-# marker on a line of its own (a whole-line match, so a finding that merely
-# QUOTES a marker in prose or a suggestion block does not gate), or — the
-# pre-marker fallback — when the body starts with that severity's icon. The
-# reviewer renders findings from ITS copy of that model; the consumer's copy
-# decides only what holds a merge in the consumer's repository.
+# WHICH THREADS GATE comes from the SEVERITY_CONFIG the CONSUMER passes.
 #
 # Two modes, one predicate:
 #   * REPORT_SHA set — post the verdict as a COMMIT STATUS under GATE_CONTEXT on
@@ -73,25 +31,10 @@
 #   * REPORT_SHA unset — exit 0 when green, 1 otherwise. The merge queue leg
 #     uses this: the job's own conclusion IS the report there.
 #
-# A STATUS, not a check run, and that distinction is load-bearing: a check run
-# POSTed for a bare sha lands in a check suite of the app's own making, whose
-# `pull_requests` array is empty, and the PR-scoped merge box counts only the
-# suites tied to the pull request. Such a run shows green on the commit and in
-# the Checks tab while the required context sits at "Expected — Waiting for
-# status to be reported" forever. A status carries no suite and is read on the
-# sha itself.
-#
-# GATE_UNREPORTED set skips the predicate entirely and posts a RED verdict on
-# REPORT_SHA — the caller's `always()` arm for a run that died before it could
-# evaluate, so a required check is never left unreported.
-#
-# Can't-verify is RED, never green: an API failure exhausting the retry ladder
-# propagates as a non-zero exit (set -e), because a gate that fails open lets a
-# pull request merge past findings nobody read.
-#
-# tests/test_review_findings_gate.py drives this script through a `gh` stub that
-# runs its own `--jq` filters over canned payloads. The safety property lives
-# inside those filters, so that is where it is pinned.
+# A STATUS, not a check run: a check run POSTed for a bare sha lands in a suite
+# with no `pull_requests`, so the required context waits forever. GATE_UNREPORTED
+# set skips the predicate and posts RED on REPORT_SHA. Can't-verify is RED: an
+# exhausted retry ladder propagates as a non-zero exit (set -e).
 #
 # Env: GH_TOKEN, GH_REPO (owner/name), PR, GATE_CONTEXT, SEVERITY_CONFIG.
 # Optional: REPORT_SHA, RUN_URL, GATE_UNREPORTED, UNREVIEWED_STATE (pending or
@@ -116,37 +59,21 @@ source "$SCRIPT_DIR/lib/review-skip-set.bash"
   echo "missing $SEVERITY_CONFIG — the gate cannot know which severities gate; failing closed" >&2
   exit 1
 }
-# MUST stay byte-identical to the consumer's required-check context: its
-# merge-queue job carries that name, and a status posted under any other one
-# leaves the head satisfying nothing. So it comes from the SSOT rather than a
-# caller's literal; a caller may still override for a second gate of its own.
+# MUST stay byte-identical to the consumer's required-check context, so it comes
+# from the SSOT; a caller may still override it for a second gate of its own.
 GATE_CONTEXT="${GATE_CONTEXT:-$(jq -er '.gate_context' "$SEVERITY_CONFIG")}"
 : "${GATE_CONTEXT:?no gate_context in $SEVERITY_CONFIG and none passed}"
 
-# The reviewer posts with the workflow GITHUB_TOKEN, so its reviews and threads
-# are authored by github-actions[bot]. A consumer whose reviewer runs under a
-# GitHub App or a PAT passes REVIEWER_LOGIN instead; leave it unset and this
-# gate reads zero reviews and holds every pull request at unreviewed. GraphQL
-# omits the REST `[bot]` suffix, and the shared jq predicates read this out of
-# `env`.
-#
-# ONE login, not a set: an external review bot marks priority with its own badge,
-# not with this reviewer's `<!-- severity: … -->` marker, and no consumer config
-# here carries a per-login severity model to read its threads with.
+# The reviewer posts as github-actions[bot]; a consumer whose reviewer runs under
+# a GitHub App or a PAT passes REVIEWER_LOGIN. ONE login, not a set: no other bot
+# stamps this reviewer's severity markers.
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN:-github-actions}"
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN_BARE%'[bot]'}"
 export REVIEWER_LOGIN_BARE
 
-# GitHub caps a status description at 140 characters, so the reason a reader
-# acts on lives in this run's log and behind target_url; the merge box gets as
-# much of its head as fits.
-#
-# It also REJECTS any non-BMP code point outright ("Description doesn't accept
-# 4-byte Unicode"), and a rejected POST is a hard red that hangs the pull
-# request at "Expected". A red reason names the offending paths, so an emoji in
-# a filename is enough to make the gate unreportable; the code points are
-# dropped here rather than trusted to be absent upstream. The full reason still
-# reaches the log line above and target_url intact.
+# GitHub caps a status description at 140 characters and REJECTS any non-BMP code
+# point, which would hang the pull request at "Expected". A red reason names
+# paths, so an emoji in a filename is dropped here. The log keeps the full reason.
 post_verdict() {
   local state="$1" description="$2"
   local stripped
@@ -166,12 +93,7 @@ post_verdict() {
 }
 
 # GATE_UNREPORTED mode: the evaluation never reached its POST, so report red
-# here instead of leaving the head with no verdict at all. An unposted REQUIRED
-# context reads as "Expected — Waiting for status to be reported", which blocks
-# the merge on a check that never arrives: thread resolution fires no workflow
-# event, so nothing re-derives this gate until the next push or a re-check
-# label, and the merge box offers nothing to act on meanwhile. Red is the same
-# state said out loud, and it keeps the retry path.
+# rather than leave a REQUIRED context at "Expected" with nothing to act on.
 if [[ -n "${GATE_UNREPORTED:-}" ]]; then
   : "${REPORT_SHA:?REPORT_SHA required to report an unevaluated gate}"
   post_verdict failure \
@@ -183,12 +105,9 @@ fi
 owner="${GH_REPO%%/*}"
 name="${GH_REPO##*/}"
 
-# Clause (c): rewrite a green verdict when the head is past what any review
-# covered. Reads the LIVE head rather than REPORT_SHA, which the merge-queue leg
-# does not set and a sweep may have read a minute ago — the claim is about the
-# pull request's current head, so it is read now. A head this cannot read leaves
-# the verdict alone: a can't-verify must not invent a hold, and the reviewed-at
-# fact is already true.
+# Clause (c): rewrite a green verdict when the LIVE head is past what any review
+# covered. A head this cannot read leaves the verdict alone: a can't-verify must
+# not invent a hold, and the reviewed-at fact is already true.
 uncovered_verdict() {
   resolve_delta_review_budget
   [[ -n "$MAX_DELTA_REVIEWS_PER_PR" ]] || return 0
@@ -236,11 +155,8 @@ shortfall_hold_reason() {
 }
 
 reviews="$(reviewer_reviews_ndjson "$owner" "$name" "$PR")"
-# Clause (a): has the reviewer read this, or does it owe no read? `read_owed`
-# false means clause (b) still decides — a pull request in the skip set can
-# carry a finding thread anyway, because the degraded review path posts its
-# finding comments before its review, so greening on the waiver alone could
-# publish success over an open finding.
+# Clause (a). `read_owed` false still runs clause (b): a skipped pull request can
+# carry a finding thread, since the degraded path posts comments before its review.
 read_owed=false
 if [[ -z "$reviews" ]] && ! pr_review_is_skipped "$owner" "$name" "$PR"; then
   read_owed=true
@@ -249,9 +165,6 @@ if [[ "$read_owed" == true ]]; then
   verdict=unreviewed
   reason="waiting for the automated review of this pull request"
 else
-  # The threads, the severity model and the refusal to run a gate that can never
-  # gate all live in the shared library, so the delta-read dispatcher asks this
-  # question through the same code rather than a second copy of the predicate.
   gating="$(unresolved_gating_findings "$owner" "$name" "$PR" "$SEVERITY_CONFIG")"
   count="$(jq 'length' <<<"$gating")"
   shortfall="$(shortfall_hold_reason)"
@@ -291,15 +204,10 @@ uncovered)
   *) state=failure ;;
   esac
   ;;
-# The state for "nothing has read this yet" is the consumer's call. `pending`
-# says "waiting" in the merge box; `failure` is louder — a pending status does
-# not appear in `gh pr checks` at all, so a reader cannot tell "the reviewer has
-# not spoken" from "no gate here". Both block a required context.
+# The state for "nothing has read this yet" is the consumer's call; both block.
 unreviewed)
-  # ALLOWLISTED, never spliced: this is the one state that must never be
-  # `success`, and a consumer input reaching `state=` unchecked is how a gate
-  # posts green over a pull request nothing has read. Anything else fails
-  # CLOSED to `failure`.
+  # ALLOWLISTED, never spliced: this state must never be `success`. Anything else
+  # fails CLOSED to `failure`.
   case "${UNREVIEWED_STATE:-pending}" in
   pending | failure) state="${UNREVIEWED_STATE:-pending}" ;;
   *)

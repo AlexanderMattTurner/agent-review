@@ -1,22 +1,12 @@
 #!/usr/bin/env bash
-# kcov-exclude: a step body with a behavioral suite that runs the real script
-#   against stubbed CLIs on PATH, asserting branches without tracing a run.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Decide whether the PR reviewer (the `review` job in review.yaml) runs for this
 # pull_request_target event. Writes run=true/false to GITHUB_OUTPUT. The model is
 # the reusable workflow's `model` input and is not decided here.
 #
-# Budget: `max-reviews-per-pr` whole-diff reads per PR, 1 by default. A later push
-# is not re-read once they are spent. The review-findings gate holds the merge on
-# the threads that read opened; resolving an addressed one is the session's own
-# job, not an automated re-read. [opus-review] is the escape valve for a head that
-# needs a fresh look.
-#
-# Runs for every PR whatever its base, so a stacked child cannot merge with the
-# review gate red.
-#
-# A DRAFT is reviewed like any other PR. The ready-PR cap drafts most PRs within
-# seconds of `opened`, so a reviewer that waited for `ready_for_review` gave feedback
-# only once the work was finished — when it is worth the least.
+# Budget: `max-reviews-per-pr` whole-diff reads per PR. A later push is not re-read
+# once they are spent; [opus-review] is the escape valve. Runs for every PR whatever
+# its base, and a DRAFT is reviewed like any other PR.
 #
 # Triggers: `opened` fires whenever the budget is at least 1. `ready_for_review` /
 # `synchronize` fire only when: (1) "[opus-review]" is in the head commit TITLE,
@@ -25,12 +15,9 @@
 # fewer reads than the budget, which re-arms `opened` after an incomplete read or a
 # cancelled job.
 #
-# `dispatch` is the fourth arm and the only one that reads a PR twice: the sweep
-# asks for the ACCUMULATED read of the pushes that landed after the covered head,
-# once the PR is otherwise ready to merge (dispatch-delta-review.sh owns that
-# question). It spends `max-delta-reviews-per-pr`, never the first-read budget, so
-# a delta read cannot starve a PR of its first pass. A dispatch for a PR nothing
-# has read yet is its FIRST read, under the first-read budget.
+# `dispatch` asks for the ACCUMULATED read of the pushes after the covered head
+# (dispatch-delta-review.sh decides when). It spends `max-delta-reviews-per-pr`,
+# never the first-read budget. On a PR nothing has read yet it is the FIRST read.
 #
 # Security: read under pull_request_target, so the untrusted head is never
 # checked out or executed, and matched only as fixed DATA strings (never eval).
@@ -42,9 +29,8 @@
 set -euo pipefail
 
 KEYWORD="[opus-review]"
-# The label that asks for a review the caller's own `if:` would skip. A caller
-# that passes an empty one gets this default rather than a wildcard, because an
-# empty name matches the empty LABEL every other event carries.
+# The label that asks for a review. Empty gets the default, since an empty name
+# would match the empty LABEL every other event carries.
 REVIEW_LABEL="${REVIEW_LABEL:-needs-auto-review}"
 LABEL="${LABEL:-}"
 REVIEWER="github-actions[bot]"                   # posts with GITHUB_TOKEN, so every review from this bot is one whole-diff read of this PR
@@ -53,27 +39,18 @@ export REVIEWER_LOGIN_BARE="${REVIEWER%'[bot]'}" # bare, since GraphQL omits the
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.github/reviewer/lib/pr-reviews.bash
 source "$_SCRIPT_DIR/lib/pr-reviews.bash"
-# How many whole-diff reads this PR may spend on the AUTOMATIC arms. The
-# `[opus-review]` head-commit opt-in and the review label are not BOUNDED by it —
-# each fires whatever the count says — but a read either one posts still counts,
-# because the number bounds what one PR costs. A caller that wants no automatic
-# read at all passes 0.
+# The AUTOMATIC arms' budget. [opus-review] and the label fire whatever the count
+# says, but a read either one posts still counts.
 require_review_budget
-# The separate budget for the accumulated read, for the reason its own arm gives.
 require_delta_review_budget
-# The cutover date the count is read against; empty means the stamp alone decides.
 require_reads_marked_from
-# Written once: both arms that short-circuit on a budget of 0 say the same thing,
-# and a reader greps the decision line to find where it was made.
 NO_BUDGET="max-reviews-per-pr is 0, so no automatic review runs on this PR"
 REPO="${REPO:?REPO (owner/name) required}"
 owner="${REPO%%/*}"
 name="${REPO##*/}"
 
-# What the review job reads back: which PR and head to read, which budget pays,
-# and where an accumulated read starts. Written on EVERY decision, so a job that
-# runs never has to re-derive them from an event payload the dispatch arm has not
-# got.
+# What the review job reads back, written on EVERY decision, so it never has to
+# re-derive them from an event payload the dispatch arm has not got.
 READ_KIND="first"
 SINCE=""
 HEAD_SHA="${HEAD_SHA:-}"
@@ -93,11 +70,8 @@ emit() { # $1 run, $2 reason, $3 recheck (default false)
 
 case "$ACTION" in # `opened` is the ONLY unconditional arm — fires once per PR; the other two fire without limit
 dispatch)
-  # The accumulated read. The sweep already decided this PR is worth one; this
-  # re-asks the two questions that can have changed since — is the covered head
-  # still behind the live one, and is the delta budget still unspent — because the
-  # dispatch and this run are minutes apart and a push or another run can land in
-  # between. It reads the live head itself: a dispatch carries no event payload.
+  # Re-ask what can change in the minutes since the sweep dispatched: is the
+  # covered head still behind the live one, and is the delta budget unspent?
   live_rc=0
   HEAD_SHA="$(retry_stdout gh pr view "${PR:?PR required on the dispatch arm}" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null)" || live_rc=$?
   if [[ "$live_rc" -ne 0 || -z "$HEAD_SHA" ]]; then
@@ -112,9 +86,7 @@ dispatch)
   fi
   coverage="$(coverage_of_reviews <<<"$reviews")"
   if [[ -z "$coverage" ]]; then
-    # Nothing has read this PR, so this is its FIRST read and the first-read
-    # budget is what bounds it. That is the re-arm for a PR whose `opened` run
-    # produced no review at all.
+    # Nothing has read this PR, so the first-read budget bounds this read.
     spent="$(real_reviewer_reviews "$owner" "$name" "$PR" 2>/dev/null | jq -rs 'length')" || spent=""
     if [[ -z "$spent" ]]; then
       emit false "could not count $REPO#${PR}'s spent reads — not reviewing rather than guessing"
@@ -149,10 +121,8 @@ opened)
   exit 0
   ;;
 labeled)
-  # The on-demand hatch, for a caller whose own `if:` skips some PRs (a low-risk
-  # title, a bot author). Such a PR reaches no other arm, so without this the
-  # label a caller's skip notice offers starts nothing. A human adds the label,
-  # so it buys one read per add and needs no head-commit bound.
+  # The on-demand hatch for a PR the caller's own `if:` skips. A human adds the
+  # label, so it buys one read per add and needs no head-commit bound.
   if [[ "$LABEL" == "$REVIEW_LABEL" ]]; then
     emit true "the $REVIEW_LABEL label asks for a review"
   else
@@ -167,25 +137,15 @@ ready_for_review | synchronize) ;;
   ;;
 esac
 
-# Trigger 1: full re-read on [opus-review] in the head commit title, on a PUSH alone — the
-# push carries the tagged head, so one tagged commit buys exactly one read, where a toggle
-# carrying no new commit would buy one per toggle off a single head. Fetch that commit
-# DIRECTLY by SHA, not the PR-commits list, which the API caps at 250 even with --paginate: on
-# a heavily-revised PR the head falls off it and the opt-in silently fails.
+# Trigger 1: full re-read on [opus-review] in the head commit title, on a PUSH alone, so
+# one tagged commit buys one read. Fetch the commit by SHA: the PR-commits list caps at 250.
 if [[ "$ACTION" == "synchronize" ]]; then
-  # A failed read is DISCARDED, not matched: empty the capture rather than
-  # suppressing the status. A non-2xx prints the API's own error body on STDOUT, so
-  # a bare `|| true` would leave that body in `message` and search it as the "commit
-  # subject", matching the keyword against a complaint. Only an empty subject makes
-  # the stated behaviour true: a transient commit-fetch failure opts nothing in, so
-  # no spurious re-review fires. Captured into a variable rather than piped to grep,
-  # whose early exit SIGPIPEs the still-writing `gh` under pipefail.
+  # A failed read is DISCARDED: a non-2xx prints the API's error body on STDOUT,
+  # which must not be searched as the commit subject.
   message="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.message' 2>/dev/null)" || message=""
   subject="${message%%$'\n'*}"
-  # INVARIANT — this is what keeps an untrusted author from buying a paid read per
-  # push: the author writes the commit title, so only an author pr_author_facts
-  # trusts may opt in by it. Anyone else falls through to the budget below, and the
-  # review label, which needs triage access, stays their way in. A failed read
+  # INVARIANT — this keeps an untrusted author from buying a paid read per push:
+  # only an author pr_author_facts trusts may opt in by the title. A failed read
   # counts as untrusted.
   if grep -qiF "$KEYWORD" <<<"$subject"; then
     facts="$(pr_author_facts "$REPO" "${PR:-}" 2>/dev/null)" || facts="null"
@@ -197,43 +157,29 @@ if [[ "$ACTION" == "synchronize" ]]; then
   fi
 fi
 
-# A budget of 0 is decided by the constant alone, so this arm pays no paginated read
-# either — the same short-circuit the `opened` arm takes for the same reason.
+# A budget of 0 is decided by the constant alone, with no paginated read.
 if [[ "$MAX_REVIEWS_PER_PR" -eq 0 ]]; then
   emit false "$NO_BUDGET"
   exit 0
 fi
 
-# Consumed only by trigger 2, and run AFTER trigger 1 so a tagged push pays no paginated
-# GraphQL read it never uses. The exit STATUS is captured separately from the state, because
-# the two empty results mean opposite things: a successful "" is the strongest reason to
-# review (nobody ever looked), while a failed "" must keep the fail-safe of not reviewing.
-# Folded together they would review on every API blip, and a malformed jq filter would read as
-# "never reviewed" and review forever. The shared library owns the pagination and the
-# latest-by-`submittedAt` fold, so this is one call and not a page walk written twice.
+# The exit STATUS is captured apart from the result: a successful "" means nobody ever
+# looked, while a failed "" must keep the fail-safe of not reviewing.
 reviews_rc=0
 count=0
 spent="$(real_reviewer_reviews "$owner" "$name" "${PR:-}" 2>/dev/null)" || reviews_rc=$?
-# Folded inside the same status capture: a jq failure here means the count is as
-# unknown as a failed walk, and left outside it `set -e` would abort before either
-# branch below wrote a decision.
+# A jq failure leaves the count as unknown as a failed walk.
 [[ "$reviews_rc" -ne 0 ]] || count="$(jq -rs 'length' <<<"$spent")" || reviews_rc=$?
 
-# Trigger 2: any state — APPROVED, DISMISSED, or a still-live CHANGES_REQUESTED / COMMENTED —
-# means the reviewer looked, so it spends one of the budgeted reads; past the budget only
-# `$KEYWORD` buys another pass. A count of 0 after a SUCCESSFUL query means no first pass ever
-# ran, so this event is it, which is what re-arms `opened` when `opened` spent no read (an
-# incomplete read, a cancelled job). Without that re-arm such a PR is never reviewed again.
+# Trigger 2: any review state spends one budgeted read. A count under the budget
+# re-arms `opened` when it spent no read (an incomplete read, a cancelled job).
 if [[ "$reviews_rc" -ne 0 ]]; then
   emit false "could not read $REPO#${PR:-} reviews (exhausted the retry ladder, rc=$reviews_rc) — not reviewing rather than guessing"
 elif [[ "$count" -lt "$MAX_REVIEWS_PER_PR" ]]; then
-  # recheck=true: a still-generating review is invisible here; the review job re-asks after the
-  # concurrency group serializes behind it. An event inside the reviewer's own window would
-  # otherwise buy a second whole-diff read of the same head.
+  # recheck=true: a still-generating review is invisible here, so the review job
+  # re-asks once its concurrency group serializes behind it.
   emit true "$REVIEWER has spent $count of $MAX_REVIEWS_PER_PR read(s) on this PR — running one on this $ACTION" true
 else
-  # The latest verdict is read HERE alone, off the walk already in hand, because
-  # only this message names it.
   latest="$(latest_of_reviews <<<"$spent")"
   state="$(jq -r '.state // ""' <<<"$latest")"
   reviewed_sha="$(jq -r '.reviewedSha // ""' <<<"$latest")"
