@@ -7,14 +7,19 @@ What the sweep itself decides is which PRs it covers and what it hands each
 per-PR script, so that is what these tests observe.
 """
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
 
-from tests._helpers import REPO_ROOT
+from graphql import parse
 
-SCRIPT = REPO_ROOT / ".github" / "scripts" / "sweep-reviewer-holds.sh"
+from tests._fake_github import _LocalGitHub, _operations
+from tests._helpers import REPO_ROOT, node_binary
+
+SCRIPT = REPO_ROOT / ".github" / "scripts" / "sweep-reviewer-holds.mjs"
+# The GitHub client the sweep imports, at the path it imports it from.
+CLIENT = REPO_ROOT / ".github" / "reviewer" / "lib-github.mjs"
+CLIENT_REL = "../reviewer/lib-github.mjs"
 # Each per-PR script the sweep runs, at the path it runs it from — relative to
 # the sweep's own directory, because that is how the sweep resolves them.
 SIBLINGS = {
@@ -22,6 +27,27 @@ SIBLINGS = {
     "review-findings-gate.sh": "../reviewer/review-findings-gate.sh",
     "dispatch-delta-review.sh": "../reviewer/dispatch-delta-review.sh",
 }
+
+
+class _OpenPullRequests(_LocalGitHub):
+    """A GitHub that answers only the open-PR listing, so a sweep that grew a
+    second API call meets the unmodelled 404 rather than a silently satisfied
+    answer."""
+
+    def __init__(self, tmp_path: Path, nodes: list[dict]):
+        self.nodes = nodes
+        super().__init__(tmp_path)
+
+    def resolve(self, method: str, path: str, body: dict) -> tuple[int, object] | None:
+        if method != "POST" or path != "/api/graphql":
+            return None
+        [operation] = _operations(parse(body.get("query", "")))
+        assert operation.name and operation.name.value == "PullRequestList"
+        connection = {
+            "nodes": self.nodes,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+        }
+        return 200, {"data": {"repository": {"pullRequests": connection}}}
 
 
 def run_sweep(
@@ -33,14 +59,15 @@ def run_sweep(
     The sweep runs its siblings by path, so it runs here out of a sandbox holding
     recording stands-in for them. They stand in for scripts that would each spend
     real GitHub API calls; the sweep's own contract is which PRs reach them and
-    with what, which is what the recordings carry. `gh` is stubbed for the same
-    reason — the PR listing is a live API read — and answers only `gh pr list`,
-    so a sweep that grew a second API call would come back empty rather than
-    silently satisfied.
+    with what, which is what the recordings carry. The PR listing is a live API
+    read, so it goes to a localhost GitHub.
     """
     sandbox = tmp_path / "scripts"
     sandbox.mkdir()
     shutil.copy(SCRIPT, sandbox / SCRIPT.name)
+    client = (sandbox / CLIENT_REL).resolve()
+    client.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(CLIENT, client)
     for name, rel in SIBLINGS.items():
         stub = (sandbox / rel).resolve()
         stub.parent.mkdir(parents=True, exist_ok=True)
@@ -51,28 +78,14 @@ def run_sweep(
         )
         stub.chmod(0o755)
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (tmp_path / "prs.json").write_text(json.dumps(prs), encoding="utf-8")
-    (bin_dir / "gh").write_text(
-        "#!/usr/bin/env bash\n"
-        f'[[ "$1" == "pr" ]] && cat "{tmp_path}/prs.json"\nexit 0\n',
-        encoding="utf-8",
-    )
-    (bin_dir / "gh").chmod(0o755)
-
-    res = subprocess.run(
-        ["bash", str(sandbox / SCRIPT.name)],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "GH_REPO": "o/r",
-            "GH_TOKEN": "t",
-            **env,
-        },
-    )
+    with _OpenPullRequests(tmp_path, prs) as github:
+        res = subprocess.run(
+            [node_binary(), str(sandbox / SCRIPT.name)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**github.env, "GH_REPO": "o/r", **env},
+        )
     calls = {}
     for name in SIBLINGS:
         log = tmp_path / f"{name}.log"
@@ -85,10 +98,11 @@ def run_sweep(
 def pull_request(
     number: int, *, head: str = "sha1", draft: bool = False, bot: bool = False
 ) -> dict:
+    """One node of the open-PR listing, as GraphQL returns it."""
     return {
         "number": number,
         "isDraft": draft,
-        "author": {"is_bot": bot},
+        "author": {"login": "someone", "__typename": "Bot" if bot else "User"},
         "headRefOid": head,
     }
 

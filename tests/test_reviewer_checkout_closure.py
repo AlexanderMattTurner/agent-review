@@ -53,8 +53,9 @@ REVIEWER_SCRIPT_DEPS = {
         ".github/reviewer/lib-github.mjs",
         *DELTA_DEPS,
     ),
-    "sweep-reviewer-holds.sh": (
-        ".github/scripts/sweep-reviewer-holds.sh",
+    "sweep-reviewer-holds.mjs": (
+        ".github/scripts/sweep-reviewer-holds.mjs",
+        ".github/reviewer/lib-github.mjs",
         *GATE_DEPS,
         *HOLD_CLEAR_DEPS,
         *DELTA_DEPS,

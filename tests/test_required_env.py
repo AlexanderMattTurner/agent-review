@@ -38,7 +38,7 @@ CASES = [
     # The resolve credential is no longer an input: it is picked from the
     # GH_TOKEN_* ladder, so PR_INPUT_DIR is the only var this script demands.
     ("approve-if-reviewer-hold-clear.sh", ["GH_REPO", "PR"]),
-    ("sweep-reviewer-holds.sh", ["GH_REPO"]),
+    ("sweep-reviewer-holds.mjs", ["GH_REPO"]),
     (
         "dispatch-delta-review-for-sha.mjs",
         ["GH_REPO", "SHA", "REVIEW_WORKFLOW"],

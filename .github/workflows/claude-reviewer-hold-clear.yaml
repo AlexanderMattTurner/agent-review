@@ -65,12 +65,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The sweep runs review-findings-gate.sh too, which sources the
-          # reviewer's thread, review and skip-set libraries and reads the
-          # severity SSOT; none of them lives under .github/scripts, so each is
-          # named here.
+          # The sweep imports the reviewer's GitHub client and runs
+          # review-findings-gate.sh, which sources the reviewer's thread, review
+          # and skip-set libraries and reads the severity SSOT. None of them lives
+          # under .github/scripts, so each is named here.
           sparse-checkout: |
             .github/scripts
+            .github/reviewer/lib-github.mjs
             .github/reviewer/review-findings-gate.sh
             .github/reviewer/dispatch-delta-review.sh
             .github/reviewer/lib/review-threads.bash
@@ -82,4 +83,4 @@ jobs:
             config/review-severities.json
           sparse-checkout-cone-mode: false
       - name: Sweep open PRs, clear any cleared reviewer hold, re-post the gate
-        run: bash .github/scripts/sweep-reviewer-holds.sh
+        run: node .github/scripts/sweep-reviewer-holds.mjs
