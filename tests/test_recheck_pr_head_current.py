@@ -126,10 +126,10 @@ def test_the_stale_bail_gates_the_read_but_not_the_gate_re_post() -> None:
     fresh = next(s for s in steps if s.get("id") == "fresh")
     cond = str(fresh["if"])
     assert "steps.recheck.outputs.skip != 'true'" in cond
-    assert (
-        "(needs.decide.outputs.recheck == 'true' || github.event.action != 'synchronize')"
-        in cond
-    ), "the bail must cover the first-review events; only the opt-in is exempt"
+    assert "needs.decide.outputs.optin != 'keyword'" in cond, (
+        "only the keyword opt-in is exempt: the newer head carries no keyword"
+    )
+    assert "github.event" not in cond, "the trigger's event never decides"
     # The head DECIDE resolved, not the payload's: a dispatch run carries no
     # pull request payload, so the payload's sha is empty there and the bail
     # would compare the live head against nothing.

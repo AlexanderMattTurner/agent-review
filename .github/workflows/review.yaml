@@ -8,9 +8,14 @@
 #
 # ── Trust model ───────────────────────────────────────────────────────────────
 #
-# The caller fires on `pull_request_target`, so these jobs hold the base
-# repository's secrets while a fork's pull request is what triggered them. Three
-# rules keep that safe, and every job below holds all three:
+# The caller fires on `workflow_run`, after an unprivileged trigger workflow ran
+# on the pull request, so these jobs hold the base repository's secrets while a
+# fork's pull request is what triggered them. GitHub runs the caller's file from
+# the DEFAULT branch. `decide` reads only the head sha, branch and repository
+# GitHub sets on that event, and finds the pull request and its state through
+# the API (resolve-workflow-run-pr.sh). Nothing the trigger run wrote — its
+# name, title, logs, outputs or artifacts — is read. Three rules keep the
+# secrets safe, and every job below holds all three:
 #   1. The checkout is the caller's DEFAULT BRANCH, from the event payload GitHub
 #      writes — never the untrusted PR head, and never the author-chosen base.
 #      Nothing requires a PR to target the default branch, so a `base.ref`
@@ -64,7 +69,7 @@ on:
         default: ""
         type: string
       review-label:
-        description: "The label that asks for a review on a pull request the CALLER's own `if:` skips — a low-risk title, a bot author. The caller must also list `labeled` in its `pull_request_target` types, or GitHub fires no run for the label."
+        description: "The label that asks for a review on a pull request the CALLER's own `if:` skips — a low-risk title, a bot author. Each time a person adds it buys one read. The trigger workflow must list `labeled` in its `pull_request` types, or GitHub fires no run for the label."
         required: false
         default: "needs-auto-review"
         type: string
@@ -84,7 +89,7 @@ on:
         default: 0
         type: number
       pr-number:
-        description: "The pull request to read on a `workflow_dispatch` run, which carries no pull request payload. Empty (the default) is every other trigger, where the event names the pull request. `dispatch-delta-review.sh` passes it when it asks for the accumulated read."
+        description: "The pull request to read on a `workflow_dispatch` run. Empty (the default) is the `workflow_run` trigger, where the run's head names the pull request. `dispatch-delta-review.sh` passes it when it asks for the accumulated read."
         required: false
         default: ""
         type: string
@@ -184,22 +189,20 @@ permissions: {}
 jobs:
   # Decide whether to review. EVERY PR is reviewed — no skip by title, author or
   # draft state — so a bot-authored or machine-cut release PR gets a genuine read
-  # rather than an unread rubber-stamp. The script then decides `opened` (always —
-  # GitHub fires it once per PR) against `ready_for_review` and `synchronize`,
-  # which both repeat without limit and so review only while the PR has spent
-  # fewer than `max-reviews-per-pr` reads, or when a trusted author's
-  # [opus-review] head-commit opt-in buys another.
+  # rather than an unread rubber-stamp. The trigger run can fire for any event
+  # without limit, so the script decides from the PR's state alone: a read while
+  # the PR has spent fewer than `max-reviews-per-pr`, or one per tagged head or
+  # label add.
   decide:
     name: Decide whether to review
-    # A dispatch names its pull request in `pr-number`, because a
-    # `workflow_dispatch` run carries no pull request payload at all.
-    if: github.event_name == 'pull_request_target' || inputs.pr-number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       # Reads the reviews already on the PR, which is what tells the script how
       # many of the automatic reads this PR has already spent.
       pull-requests: read
+      # Reads the PR's label events: when the review label was last added.
+      issues: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
       # True only for the never-reviewed trigger, whose read can race a review
@@ -213,6 +216,10 @@ jobs:
       head_sha: ${{ steps.decide.outputs.head_sha }}
       read: ${{ steps.decide.outputs.read }}
       since: ${{ steps.decide.outputs.since }}
+      # Which opt-in arm bought the read, and the label add it answers; the
+      # re-check asks that arm's own question.
+      optin: ${{ steps.decide.outputs.optin }}
+      label_at: ${{ steps.decide.outputs.label_at }}
     steps:
       # No caller checkout at all: this job runs the reviewer's own script and
       # reads the PR through the API, so the repository under review is never on
@@ -240,25 +247,50 @@ jobs:
           git -C "${dest}" checkout --detach "${REVIEWER_REF}"
           # Outside GITHUB_WORKSPACE on purpose: the reviewed repository's
           # checkout must not be able to replace the code reviewing it.
-          echo "REVIEWER_DIR=${dest}/.github/reviewer" >>"$GITHUB_ENV"
-          # The coverage stamp records which reviewer read the pull request, so a
-          # later run can tell a read by an older reviewer from its own.
-          echo "REVIEWER_SHA=$(git -C "${dest}" rev-parse HEAD)" >>"$GITHUB_ENV"
+          # The coverage stamp (REVIEWER_SHA) records which reviewer read the pull
+          # request, so a later run can tell a read by an older reviewer from its
+          # own.
+          {
+            echo "REVIEWER_DIR=${dest}/.github/reviewer"
+            echo "REVIEWER_ROOT=${dest}"
+            echo "REVIEWER_SHA=$(git -C "${dest}" rev-parse HEAD)"
+          } >>"$GITHUB_ENV"
+
+      - name: Find the pull request and its state
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          # The three fields GitHub sets on the event. The trigger run's name,
+          # title, logs and artifacts belong to the PR author and are never read.
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          LABEL: ${{ inputs.review-label }}
+        run: |
+          if [[ -z "$PR_NUMBER" && "$EVENT_NAME" != "workflow_run" ]]; then
+            echo "::error::review.yaml runs on workflow_run (or a dispatch that passes pr-number), not on ${EVENT_NAME}. See the README's 'Call it' section."
+            exit 1
+          fi
+          bash "${REVIEWER_ROOT}/.github/scripts/resolve-workflow-run-pr.sh"
 
       - name: Decide whether to review
         id: decide
+        # A stale head or a closed PR resolves to nothing: the run for the live
+        # head decides for it.
+        if: steps.pr.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # `dispatch` is the accumulated read's own arm; every other value is
-          # the pull_request_target action GitHub sent.
-          ACTION: ${{ inputs.pr-number != '' && 'dispatch' || github.event.action }}
+          # `dispatch` is the accumulated read's own arm, and it reads the live
+          # head itself.
+          ACTION: ${{ inputs.pr-number != '' && 'dispatch' || 'workflow_run' }}
           REPO: ${{ github.repository }}
-          # Empty on a dispatch, where the script reads the live head itself.
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR: ${{ inputs.pr-number || github.event.pull_request.number }}
-          # The on-demand hatch. `labeled` reaches here only from a caller that
-          # lists it, and only this label answers true.
-          LABEL: ${{ github.event.label.name }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PR: ${{ steps.pr.outputs.pr }}
+          # Empty while the review label is absent.
+          LABEL_ADDED_AT: ${{ steps.pr.outputs.label_added_at }}
           REVIEW_LABEL: ${{ inputs.review-label }}
           MAX_REVIEWS_PER_PR: ${{ inputs.max-reviews-per-pr }}
           MAX_DELTA_REVIEWS_PER_PR: ${{ inputs.max-delta-reviews-per-pr }}
@@ -322,8 +354,11 @@ jobs:
           MAX_REVIEWS_PER_PR: ${{ inputs.max-reviews-per-pr }}
           MAX_DELTA_REVIEWS_PER_PR: ${{ inputs.max-delta-reviews-per-pr }}
           # Which budget this run is spending, so the re-check asks about the
-          # same one decide approved.
+          # same one decide approved — or, for an opt-in, the opt-in's question.
           READ_KIND: ${{ needs.decide.outputs.read }}
+          OPTIN: ${{ needs.decide.outputs.optin }}
+          HEAD_SHA: ${{ needs.decide.outputs.head_sha }}
+          LABEL_ADDED_AT: ${{ needs.decide.outputs.label_at }}
           READS_MARKED_FROM: ${{ inputs.reads-marked-from }}
         run: bash "${REVIEWER_DIR}/recheck-pr-review-owed.sh"
 
@@ -359,12 +394,12 @@ jobs:
         # The owed-review re-check runs before the setup steps, so a push landing
         # inside that window still spends a paid read on a head nobody waits on.
         # This asks the same question at the last step boundary before the read.
-        # The [opus-review] synchronize opt-in alone is exempt: it has no
-        # guaranteed successor run, so bailing could strand the request.
+        # The [opus-review] opt-in alone is exempt: the newer head carries no
+        # keyword, so no later run would read the tagged one.
         id: fresh
         if: >-
           steps.recheck.outputs.skip != 'true' &&
-          (needs.decide.outputs.recheck == 'true' || github.event.action != 'synchronize')
+          needs.decide.outputs.optin != 'keyword'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -419,7 +454,9 @@ jobs:
   # review-ladder.py carries the ladder state between them. One leg per shard,
   # or the one `whole` leg; every leg runs the same prompt and ladder.
   read:
-    name: Claude PR review (read)
+    # The PR number is what recheck-pr-review-owed.sh attributes a live read by:
+    # a `workflow_run` run names no pull request of its own.
+    name: Claude PR review (read) of PR ${{ needs.decide.outputs.pr }}
     needs: [decide, prepare]
     if: needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs.withheld != 'true'
     runs-on: ubuntu-latest
@@ -508,11 +545,6 @@ jobs:
           REVIEW_TIMEOUT_SECONDS: ${{ inputs.review-timeout-seconds }}
         run: /usr/bin/python3 "${REVIEWER_DIR}/review-ladder.py" plan
 
-      - name: Serve the trusted checkout as the PR's base
-        # The action restores its config from the event's base.ref, which can
-        # be deleted while this job queues, or a stacked PR's own branch.
-        run: bash "${REVIEWER_DIR}/serve-checkout-as-pr-base.sh"
-
       # One credential attempt. Every copy below is this same step: the judge
       # step after it sets LADDER_GO, LADDER_RUNG and LADDER_KIND for the next
       # copy. The token is chosen by rung number here, in the expression, so no
@@ -552,9 +584,8 @@ jobs:
           # minting its GitHub App token, which would carry write scopes.
           github_token: ${{ github.token }}
           prompt: ${{ steps.plan.outputs.prompt }}
-          # INVARIANT — the action ignores this input on a PR event and restores
-          # CLAUDE.md and .claude/ from `origin/<base.ref>`, which the step above
-          # serves from this checkout. A dispatch restores nothing.
+          # A `workflow_run` or dispatch event carries no pull request, so the
+          # action restores no config from a PR base and works in this checkout.
           base_branch: ${{ github.event.repository.default_branch }}
           # The model is named here, ahead of the plan's flags, so the step that
           # spends the credential states which model it pays for.
@@ -563,6 +594,9 @@ jobs:
             ${{ steps.plan.outputs.claude_args }}
           # A fork author and a bot both get a read. That is safe only because
           # this job holds contents:read and the agent has no shell or network.
+          # The action reads a fork's `workflow_run` as a fork's pull request and
+          # skips it unless this is "true".
+          allow_fork_prs: "true"
           allowed_non_write_users: "*"
           allowed_bots: "*"
           # The action posts nothing from this job: findings leave as structured

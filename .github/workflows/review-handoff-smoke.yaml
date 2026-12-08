@@ -1,6 +1,6 @@
 name: Review hand-off smoke
 
-# This repo's own review runs under pull_request_target, so it runs MAIN's
+# This repo's own review runs under workflow_run, so it runs MAIN's
 # review.yaml and never the PR's. Nothing else runs the hand-off from a read
 # leg to the post job, so a layout change there merges unexercised.
 #

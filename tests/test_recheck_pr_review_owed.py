@@ -25,31 +25,46 @@ def _run(
     *,
     review_states: tuple[str, ...] = (),
     runs: list[dict] | None = None,
-    jobs: list[dict] | None = None,
+    jobs: list[dict] | dict[int, list[dict]] | None = None,
     fail: bool = False,
     fail_runs: bool = False,
     fail_jobs: bool = False,
     max_reviews: str = "1",
     max_delta_reviews: str = "1",
     read_kind: str = "first",
+    optin: str = "",
+    head_sha: str = "",
+    label_added_at: str = "",
+    review_shas: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess, str, str]:
     """Drive the REAL script with a `gh` stub answering the shared reviews query
     with one NDJSON node per entry in `review_states`, oldest first (nothing at
     all for an empty tuple — how "never reviewed" reaches the script), the
-    workflow-runs listing with `runs`, and every per-run jobs listing with `jobs`
-    (the script's own jq does the filtering). The number of entries is what the
-    script compares against MAX_REVIEWS_PER_PR. Returns (proc, skip, argv)."""
+    workflow-runs listing with `runs`, and each per-run jobs listing with `jobs`
+    — one list for every run, or a list per run id (the script's own jq does the
+    filtering). `review_shas` names the commit each review read. The number of
+    entries is what the script compares against MAX_REVIEWS_PER_PR. Returns
+    (proc, skip, argv)."""
     gh = tmp_path / "gh"
     nodes = "".join(
         "printf '"
         f'{{"state":"{state}","body":"read {n} {READ_MARKER}",'
         f'"submittedAt":"2024-01-{n + 1:02d}T00:00:00Z",'
-        f'"reviewId":"{n + 1}","reviewedSha":"c0ffee"}}'
+        f'"reviewId":"{n + 1}","reviewedSha":"{sha}"}}'
         "\\n' ; "
-        for n, state in enumerate(review_states)
+        for n, (state, sha) in enumerate(
+            zip(review_states, review_shas or ("c0ffee",) * len(review_states))
+        )
     )
     runs_arm = "exit 7" if fail_runs else 'cat "$RUNS_JSON_FILE"'
-    jobs_arm = "exit 7" if fail_jobs else 'cat "$JOBS_JSON_FILE"'
+    # The run id sits between `actions/runs/` and `/jobs`; a run with no list of
+    # its own gets the shared one.
+    jobs_arm = (
+        "exit 7"
+        if fail_jobs
+        else 'id="${*##*actions/runs/}"; id="${id%%/jobs*}"; '
+        'f="$JOBS_DIR/$id.json"; [[ -f "$f" ]] || f="$JOBS_JSON_FILE"; cat "$f"'
+    )
     gh.write_text(
         '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$GH_ARGV_FILE"\n'
         + (
@@ -67,8 +82,16 @@ def _run(
     (tmp_path / "runs.json").write_text(
         json.dumps({"workflow_runs": runs or []}), encoding="utf-8"
     )
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(exist_ok=True)
+    per_run = jobs if isinstance(jobs, dict) else {}
+    for run_id, run_jobs in per_run.items():
+        (jobs_dir / f"{run_id}.json").write_text(
+            json.dumps({"jobs": run_jobs}), encoding="utf-8"
+        )
     (tmp_path / "jobs.json").write_text(
-        json.dumps({"jobs": jobs or []}), encoding="utf-8"
+        json.dumps({"jobs": [] if isinstance(jobs, dict) else jobs or []}),
+        encoding="utf-8",
     )
     out_file = tmp_path / "github_output"
     out_file.write_text("", encoding="utf-8")
@@ -84,9 +107,13 @@ def _run(
             "GH_ARGV_FILE": str(argv_file),
             "RUNS_JSON_FILE": str(tmp_path / "runs.json"),
             "JOBS_JSON_FILE": str(tmp_path / "jobs.json"),
+            "JOBS_DIR": str(jobs_dir),
             "GH_TOKEN": "fake",
             "REPO": "owner/repo",
             "PR": "42",
+            "OPTIN": optin,
+            "HEAD_SHA": head_sha,
+            "LABEL_ADDED_AT": label_added_at,
             "GITHUB_RUN_ID": str(OWN_RUN_ID),
             "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/review.yaml@refs/heads/main",
             # Only the delay is test-tuned, so the fail cases still exercise the
@@ -196,16 +223,19 @@ def test_a_leading_zero_budget_is_refused_rather_than_read_as_octal(
     assert "no leading zero" in proc.stderr, proc.stderr
 
 
-READ_JOB = {"name": "Claude PR review (read)", "status": "in_progress"}
+# review.yaml names the read job after the PR it reads. A `workflow_run` run
+# names no pull request of its own, so that name is how a run is attributed.
+READ = "Claude PR review (read) of PR 42"
+READ_JOB = {"name": READ, "status": "in_progress"}
 POST_JOB = {"name": "Post the PR review", "status": "queued"}
 # A read leg that delivered: only after one did is a live post job a read in flight.
 READ_DONE = {
-    "name": "Claude PR review (read)",
+    "name": READ,
     "status": "completed",
     "conclusion": "success",
 }
 READ_FAILED = {
-    "name": "Claude PR review (read)",
+    "name": READ,
     "status": "completed",
     "conclusion": "failure",
 }
@@ -221,9 +251,7 @@ def test_an_in_flight_earlier_run_counts_as_the_review(
     """The review is read and posted AFTER the earlier run's prepare job
     released the concurrency group, so with no submitted review yet, an earlier
     run whose read or post job is still live IS the read in progress."""
-    proc, skip, argv = _run(
-        tmp_path, runs=[{"id": 99, "pull_requests": [{"number": 42}]}], jobs=jobs
-    )
+    proc, skip, argv = _run(tmp_path, runs=[{"id": 99}], jobs=jobs)
     assert proc.returncode == 0, proc.stderr
     assert skip == "true"
     assert "actions/workflows/review.yaml/runs" in argv
@@ -245,7 +273,7 @@ def test_a_read_in_flight_stops_this_one_only_when_it_fills_the_budget(
     proc, skip, _ = _run(
         tmp_path,
         review_states=("COMMENTED",),
-        runs=[{"id": 99, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": 99}],
         jobs=[READ_JOB],
         max_reviews="3",
     )
@@ -261,7 +289,7 @@ def test_a_read_in_flight_plus_a_spent_one_fills_a_budget_of_two(
     _, skip, _ = _run(
         tmp_path,
         review_states=("COMMENTED",),
-        runs=[{"id": 99, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": 99}],
         jobs=[READ_JOB],
         max_reviews="2",
     )
@@ -271,7 +299,7 @@ def test_a_read_in_flight_plus_a_spent_one_fills_a_budget_of_two(
 # What GitHub actually names these jobs once a consumer calls the reviewer as a
 # reusable workflow: the calling job's id, then the job's own name.
 CALLED_READ_JOB = {
-    "name": "review / Claude PR review (read)",
+    "name": f"review / {READ}",
     "status": "in_progress",
 }
 CALLED_POST_JOB = {
@@ -280,7 +308,7 @@ CALLED_POST_JOB = {
 }
 # A sharded read's leg: GitHub appends the matrix value after the job's name.
 CALLED_SHARD_LEG = {
-    "name": "review / Claude PR review (read) (shard-03.diff)",
+    "name": f"review / {READ} (shard-03.diff)",
     "status": "queued",
 }
 
@@ -295,9 +323,7 @@ def test_a_called_workflows_prefixed_job_still_counts_as_the_review(
     each job under the caller's job id. An anchored prefix match finds no live
     read, this run reviews anyway, and the PR pays for a second whole-diff read
     of the head the earlier run is already reading."""
-    _, skip, _ = _run(
-        tmp_path, runs=[{"id": 99, "pull_requests": [{"number": 42}]}], jobs=jobs
-    )
+    _, skip, _ = _run(tmp_path, runs=[{"id": 99}], jobs=jobs)
     assert skip == "true"
 
 
@@ -307,7 +333,7 @@ def test_a_post_whose_read_failed_is_not_the_read(tmp_path: Path) -> None:
     leave this head with no whole-diff read."""
     _, skip, _ = _run(
         tmp_path,
-        runs=[{"id": 99, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": 99}],
         jobs=[READ_FAILED, POST_JOB],
     )
     assert skip == "false"
@@ -321,7 +347,7 @@ def test_every_pre_completion_run_status_is_a_candidate(
     runners counts exactly like one already executing."""
     _, skip, _ = _run(
         tmp_path,
-        runs=[{"id": 99, "status": status, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": 99, "status": status}],
         jobs=[READ_JOB],
     )
     assert skip == "true"
@@ -333,8 +359,8 @@ def test_a_run_with_no_live_read_job_is_not_the_read(tmp_path: Path) -> None:
     flight. Yielding to it would leave this head with no whole-diff read."""
     proc, skip, _ = _run(
         tmp_path,
-        runs=[{"id": 99, "pull_requests": [{"number": 42}]}],
-        jobs=[DELTA_JOB, {"name": "Claude PR review (read)", "status": "completed"}],
+        runs=[{"id": 99}],
+        jobs=[DELTA_JOB, {"name": READ, "status": "completed"}],
     )
     assert proc.returncode == 0, proc.stderr
     assert skip == "false"
@@ -346,7 +372,7 @@ def test_a_newer_run_is_waiting_on_us_and_does_not_count(tmp_path: Path) -> None
     if its own decide resolves to run=false, nobody reviews this head."""
     proc, skip, _ = _run(
         tmp_path,
-        runs=[{"id": OWN_RUN_ID + 1, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": OWN_RUN_ID + 1}],
         jobs=[READ_JOB],
     )
     assert proc.returncode == 0, proc.stderr
@@ -358,7 +384,7 @@ def test_an_unreadable_jobs_list_still_reviews(tmp_path: Path) -> None:
     is not evidence of a review in flight."""
     proc, skip, _ = _run(
         tmp_path,
-        runs=[{"id": 99, "pull_requests": [{"number": 42}]}],
+        runs=[{"id": 99}],
         fail_jobs=True,
     )
     assert proc.returncode == 0, proc.stderr
@@ -367,16 +393,18 @@ def test_an_unreadable_jobs_list_still_reviews(tmp_path: Path) -> None:
 
 def test_our_own_run_and_other_prs_runs_do_not_count(tmp_path: Path) -> None:
     """This run always appears in the in-progress listing; counting it (or a
-    run reviewing a different PR) would skip every first pass. Both decoys are
-    OLDER than us, so only their identity — not the age filter — excludes them."""
+    run reviewing a different PR) would skip every first pass. The decoys are
+    OLDER than us, so only their identity — not the age filter — excludes them.
+    PR 420 pins the digit boundary: PR 42's name is a prefix of it."""
     proc, skip, _ = _run(
         tmp_path,
-        runs=[
-            {"id": OWN_RUN_ID, "pull_requests": [{"number": 42}]},
-            {"id": 88, "pull_requests": [{"number": 99}]},
-            {"id": 89, "pull_requests": []},
-        ],
-        jobs=[READ_JOB],
+        runs=[{"id": OWN_RUN_ID}, {"id": 88}, {"id": 89}, {"id": 90}],
+        jobs={
+            OWN_RUN_ID: [READ_JOB],
+            88: [{"name": "Claude PR review (read) of PR 99", "status": "queued"}],
+            89: [{"name": "Claude PR review (read) of PR 420", "status": "queued"}],
+            90: [{"name": "Claude PR review (read) of PR ", "status": "queued"}],
+        },
     )
     assert proc.returncode == 0, proc.stderr
     assert skip == "false"
@@ -393,6 +421,84 @@ def test_an_unreadable_query_still_reviews(tmp_path: Path, kwargs: dict) -> None
     assert "could not read" in proc.stdout, (
         "the fail-open must be distinguishable from a genuinely unreviewed PR"
     )
+
+
+# ── The opt-in arms ───────────────────────────────────────────────────────────
+#
+# The keyword and the label fire whatever the count says, so the budget must not
+# answer their re-check: each one asks its own question instead.
+
+HEAD = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("review_shas", "skip_expected"),
+    [((HEAD,), "true"), (("c0ffee",), "false")],
+    ids=["a read of this head landed", "only an older head was read"],
+)
+def test_the_keyword_re_check_asks_whether_this_head_was_read(
+    tmp_path: Path, review_shas: tuple[str, ...], skip_expected: str
+) -> None:
+    """The spent read of an OLDER head is what the keyword buys past, so it
+    cannot cancel the read. A read of THIS head that landed while this run
+    queued answers the keyword, and a second one would pay twice."""
+    proc, skip, _ = _run(
+        tmp_path,
+        review_states=("COMMENTED",),
+        review_shas=review_shas,
+        optin="keyword",
+        head_sha=HEAD,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert skip == skip_expected, proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("label_added_at", "skip_expected"),
+    [("2023-12-31T00:00:00Z", "true"), ("2024-02-01T00:00:00Z", "false")],
+    ids=["a read after the add", "only a read before the add"],
+)
+def test_the_label_re_check_asks_whether_a_read_followed_the_add(
+    tmp_path: Path, label_added_at: str, skip_expected: str
+) -> None:
+    proc, skip, _ = _run(
+        tmp_path,
+        review_states=("COMMENTED",),
+        optin="label",
+        label_added_at=label_added_at,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert skip == skip_expected, proc.stdout
+
+
+def test_an_opt_in_yields_to_a_read_already_in_flight(tmp_path: Path) -> None:
+    """Two trigger runs on one tagged head both decide the opt-in. The earlier
+    one is reading; it answers the opt-in as well as this one would."""
+    _, skip, _ = _run(
+        tmp_path, runs=[{"id": 99}], jobs=[READ_JOB], optin="keyword", head_sha=HEAD
+    )
+    assert skip == "true"
+
+
+def test_an_unknown_opt_in_fails_loud(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "REPO": "owner/repo",
+            "PR": "42",
+            "GITHUB_RUN_ID": str(OWN_RUN_ID),
+            "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/review.yaml@main",
+            "GITHUB_OUTPUT": str(tmp_path / "out"),
+            "MAX_REVIEWS_PER_PR": "1",
+            "MAX_DELTA_REVIEWS_PER_PR": "1",
+            "OPTIN": "budget",
+        },
+    )
+    assert proc.returncode == 1
+    assert "OPTIN must be keyword or label" in proc.stderr, proc.stderr
 
 
 def _jobs() -> dict:
@@ -419,12 +525,14 @@ def test_the_recheck_gates_the_read_but_not_the_gate_re_post() -> None:
     )
     steps = _prepare_job()["steps"]
     recheck = next(s for s in steps if s.get("id") == "recheck")
-    assert recheck["if"] == "needs.decide.outputs.recheck == 'true'", (
-        "only decide's budget arm may reach the re-check: that script judges the "
-        "budget alone and answers skip=true whenever the spent reads fill it, so a "
-        "condition widened to the keyword or the label arm would cancel exactly the "
-        "two reads that fire whatever the count says"
-    )
+    assert recheck["if"] == "needs.decide.outputs.recheck == 'true'"
+    # Every arm re-checks now, so the opt-in arms must reach it NAMED: without
+    # OPTIN the script judges the budget alone and answers skip=true whenever the
+    # spent reads fill it, cancelling exactly the two reads that fire whatever
+    # the count says.
+    assert recheck["env"]["OPTIN"] == "${{ needs.decide.outputs.optin }}"
+    assert recheck["env"]["HEAD_SHA"] == "${{ needs.decide.outputs.head_sha }}"
+    assert recheck["env"]["LABEL_ADDED_AT"] == "${{ needs.decide.outputs.label_at }}"
     gated = {
         s.get("id") or str(s.get("uses", "")).split("@")[0]
         for s in steps

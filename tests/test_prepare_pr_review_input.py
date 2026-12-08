@@ -636,7 +636,7 @@ def test_oversized_diff_is_sharded_rather_than_skipped(tmp_path: Path) -> None:
 # ── The read-leg cap for an author outside the repository ─────────────────────
 #
 # Six files at ten lines a shard are three legs, over a cap of two. A fork's
-# pull request runs under pull_request_target on the caller's credentials, so
+# pull request gets a read on the caller's credentials, so
 # the cap is what bounds the spend one stranger's pull request can start.
 
 

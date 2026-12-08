@@ -16,7 +16,11 @@
 # (lib-post-review-with-retry.sh), because an APPROVE can 422 here the same way
 # it does in the reviewer's post-pr-review.sh.
 #
-# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR.
+# It approves each head ONCE. The caller runs on every trigger of a skipped PR,
+# a label or a review included, and each run would otherwise add one more
+# approval to the same head.
+#
+# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, HEAD_SHA.
 set -euo pipefail
 
 # shellcheck source=.github/scripts/lib-post-review-with-retry.sh
@@ -28,6 +32,17 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../reviewer/lib" && pwd)/pr-reviews
 
 : "${PR:?PR number required}"
 : "${GH_REPO:?GH_REPO required}"
+: "${HEAD_SHA:?HEAD_SHA required — the head this approval is for}"
+
+# A dismissed approval reads DISMISSED, so a push that dismissed it re-approves.
+export REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN_BARE:-github-actions}"
+approved="$(reviewer_reviews_ndjson "${GH_REPO%%/*}" "${GH_REPO##*/}" "$PR" |
+  jq -rs --arg sha "$HEAD_SHA" --arg marker "$AUTO_APPROVAL_MARKER" \
+    'any(.[]; .state == "APPROVED" and .reviewedSha == $sha and ((.body // "") | contains($marker)))')"
+if [[ "$approved" == "true" ]]; then
+  echo "${GH_REPO}#${PR} already carries this approval on ${HEAD_SHA}."
+  exit 0
+fi
 
 # The marker is what keeps this approval from spending the PR's one whole-diff
 # read: without it the reviewer's own decide step reads this back as "already

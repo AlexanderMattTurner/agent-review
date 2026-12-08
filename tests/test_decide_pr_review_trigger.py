@@ -3,35 +3,35 @@ that decides whether review.yaml's reviewer runs. The model is the reusable
 workflow's own input, so this script never picks one.
 
 Contract:
+  * the event that started the trigger run never decides anything. The caller
+    runs on `workflow_run`, the pull request author writes the trigger, and so
+    it can fire on any event at any time. The script reads only the PR's state.
   * a DRAFT is decided exactly like a ready PR — the script never reads the draft
     state at all. The ready-PR cap drafts most PRs within seconds of `opened`, so
     a reviewer that waited for `ready_for_review` would give its feedback only
     once the work was finished.
-  * opened -> run whenever the budget is at least 1 (its first review). GitHub
-    fires this action exactly once per pull request, so no review can exist yet
-    and the count is 0 by construction — the arm reads the budget, never the API.
-  * ready_for_review / synchronize -> run when EITHER
-      1. the event is a `synchronize` AND the head commit's TITLE (subject line,
-         not body) carries the "[opus-review]" opt-in (matched
-         case-insensitively) -> a full re-read. A `ready_for_review` never opts
-         in: a toggle carries no new commit, so honoring it would buy one read
-         per toggle off a single tagged head; or
-      2. the reviewer bot has spent FEWER reads than `max-reviews-per-pr`, which
-         is 1 by default — so the first pass re-arms when `opened` produced no
-         review, and a higher budget buys the next read on the next push.
+  * `workflow_run` -> run when ONE of these holds:
+      1. the head commit's TITLE (subject line, not body) carries the
+         "[opus-review]" opt-in (matched case-insensitively), the author is
+         trusted, and no review covers that head yet. One tagged head buys one
+         read, however often the trigger fires on it;
+      2. the review label is on the PR and no read was submitted after its
+         latest add (LABEL_ADDED_AT). One add buys one read;
+      3. the reviewer bot has spent FEWER reads than `max-reviews-per-pr`, which
+         is 1 by default — the first read of a new PR, and its re-arm when an
+         earlier read posted nothing.
     Any verdict — APPROVED, DISMISSED, or a still-outstanding CHANGES_REQUESTED
-    or COMMENTED — spends one read; past the budget no repeatable event buys
-    another, and only the [opus-review] opt-in and the review label do. Both
-    `ready_for_review` and `synchronize` can fire without limit on one PR, so an
-    unconditional arm on either costs a whole-diff Opus read per fire.
+    or COMMENTED — spends one read; past the budget only the opt-in and the
+    label buy another.
   * the base branch never decides anything: a PR based on a feature branch is
     reviewed exactly like one based on the default branch. Enforcement matches —
     a second ruleset requires the same checks over `claude/**` — so a merged
     stacked child brings in no unread code and buys no re-read.
-  * `recheck` is true for trigger 2 alone — that read can race a review still
-    being generated, so the review job re-asks the question from inside its
-    concurrency group (see test_recheck_pr_review_owed.py).
-  * any other action -> never run.
+  * every run=true asks for the re-check (`recheck=true`), because a run for a
+    later trigger can decide the same read while this one still reads. `optin`
+    names arm 1 or 2, so the re-check asks that arm's question
+    (see test_recheck_pr_review_owed.py).
+  * any other ACTION -> never run.
   * the head commit message is fetched via `gh api .../commits/<sha>` and the
     review state via lib/pr-reviews.bash's shared GraphQL read, read as DATA; a
     `gh` failure yields run=false (no review, no red), never a spurious re-review.
@@ -139,7 +139,7 @@ def _run(
     expect_recheck: str | None = None,
     base_ref: str = "main",
     commits_fail: bool = False,
-    label: str = "",
+    label_added_at: str = "",
     review_label: str | None = None,
     max_reviews: str = "1",
     max_delta_reviews: str = "1",
@@ -184,7 +184,7 @@ def _run(
         "PR": "42",
         "BASE_REF": base_ref,
         "GITHUB_BASE_REF": base_ref,
-        "LABEL": label,
+        "LABEL_ADDED_AT": label_added_at,
         # The script takes no default of its own — review.yaml's input owns the
         # number — so every run names one, and the shipped default is pinned
         # against that input by test_the_workflow_owns_the_read_budget.
@@ -217,169 +217,103 @@ def _run(
     return proc, run_lines[0], argv_file.read_text(encoding="utf-8")
 
 
-def test_first_review_always_runs(tmp_path: Path) -> None:
-    """A newly opened PR is always reviewed, without consulting gh."""
-    proc, run, argv = _run(tmp_path, "opened", expect_recheck="false")
+def test_a_pr_nothing_has_read_gets_its_first_read(tmp_path: Path) -> None:
+    """A new PR has spent none of its budget, so the first trigger run reads it.
+    There is no `opened` arm: the trigger author picks the events, so the count
+    of spent reads is what bounds the first read."""
+    proc, run, argv = _run(tmp_path, "workflow_run", expect_recheck="true")
     assert proc.returncode == 0, proc.stderr
     assert run == "true"
-    # `opened` makes NO call at all. Gating the first look on the reviews read
-    # would put a fallible query in front of the one event every PR depends on.
-    assert argv.splitlines() == [], argv
-
-
-def test_opened_reviews_even_when_a_verdict_already_exists(tmp_path: Path) -> None:
-    """`opened` stays unconditional. GitHub fires it once per pull request, so it
-    cannot be spent twice — and gating it on the reviews read would put a live
-    API call in front of the one event every PR depends on for its first look."""
-    _, run, argv = _run(tmp_path, "opened", review_states=("APPROVED",))
-    assert run == "true"
-    assert "graphql" not in argv
+    assert "graphql" in argv, "the first read is bounded by the reviews it counts"
 
 
 @pytest.mark.parametrize(
     "state", ["CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"]
 )
-def test_a_draft_ready_toggle_after_a_verdict_is_not_re_read(
-    tmp_path: Path, state: str
-) -> None:
-    """A PR marked ready AFTER it was reviewed buys no second whole-diff read.
+def test_a_trigger_after_a_verdict_is_not_re_read(tmp_path: Path, state: str) -> None:
+    """A trigger run on a PR that was already read buys no second whole-diff read.
 
-    An author can toggle a PR between draft and ready without limit, and each
-    toggle re-fires this workflow on the SAME head. PR #3437 paid for three
-    whole-diff Opus reads against its one-read budget ($0.79 + $0.74 + $1.19 =
-    $2.72) because two `ready_for_review` toggles each emitted run=true."""
-    proc, run, argv = _run(tmp_path, "ready_for_review", review_states=(state,))
+    An author can fire the trigger without limit — a draft toggle, a label, a
+    review comment — and each fire starts this workflow on the SAME head. PR
+    #3437 paid for three whole-diff Opus reads against its one-read budget
+    ($0.79 + $0.74 + $1.19 = $2.72) because two `ready_for_review` toggles each
+    emitted run=true."""
+    proc, run, argv = _run(tmp_path, "workflow_run", review_states=(state,))
     assert proc.returncode == 0, proc.stderr
     assert run == "false"
-    assert "graphql" in argv, "the toggle must consult the reviews it claims to check"
+    assert "graphql" in argv, "the run must consult the reviews it claims to check"
 
 
-def test_a_draft_opened_pr_is_reviewed_on_ready_for_review(tmp_path: Path) -> None:
-    """The other side of the same arm: a PR opened as a DRAFT spends no `opened`
-    review, so its first `ready_for_review` must run the first pass. Reviewing
-    only on a spent-read miss yields exactly that."""
-    proc, run, argv = _run(
+@pytest.mark.parametrize(
+    ("head_sha", "expected"), [(HEAD_SHA, "true"), (REVIEWED_SHA, "false")]
+)
+def test_a_tagged_head_buys_exactly_one_read(
+    tmp_path: Path, head_sha: str, expected: str
+) -> None:
+    """The [opus-review] opt-in buys one read per tagged HEAD. Every trigger on
+    that head after the read is answered by the review that covers it, so a
+    toggled draft or a label edit cannot buy a read per fire."""
+    proc, run, _ = _run(
         tmp_path,
-        "ready_for_review",
-        review_states=(),
-        # The same race the never-reviewed push path has: a review still being
-        # generated is submitted-review-invisible, so the review job re-asks from
-        # inside its concurrency group.
-        expect_recheck="true",
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert run == "true"
-    assert "graphql" in argv
-
-
-@pytest.mark.parametrize("head_sha", [HEAD_SHA, REVIEWED_SHA])
-def test_a_tagged_toggle_never_buys_a_read(tmp_path: Path, head_sha: str) -> None:
-    """The [opus-review] opt-in is bought by a PUSH, never by a toggle.
-
-    A draft->ready toggle carries no new commit, so one tagged head can be
-    toggled without limit and would buy a whole-diff read on every toggle — the
-    same unbounded spend, through the opt-in instead of the arm. The head is
-    unread or already read; neither honors the tag. A push carrying the tag is
-    what opts in, on a draft as much as on a ready PR — see
-    test_synchronize_keyword_wins_over_a_spent_review and
-    test_a_draft_still_opts_in_with_the_keyword."""
-    _, run, argv = _run(
-        tmp_path,
-        "ready_for_review",
+        "workflow_run",
         message="[opus-review] big rework",
         review_states=("APPROVED",),
         head_sha=head_sha,
     )
-    assert run == "false"
-    assert "/commits/" not in argv, "a toggle reads no commit title"
-
-
-# `opened` is the sole action GitHub fires exactly once per pull request, so it
-# is the sole action allowed an unconditional review.
-_ONCE_PER_PR_ACTIONS = frozenset({"opened"})
-
-
-def test_every_repeatable_subscribed_action_respects_the_spent_read(
-    tmp_path: Path,
-) -> None:
-    """The invariant, driven from the caller's own event list: every action the
-    reviewer is called on that can fire more than once on one PR must decline
-    when the one whole-diff read is already spent. Subscribing to a new
-    repeatable action without giving it that check fails here rather than
-    silently costing one Opus read per fire.
-
-    The reusable workflow declares no `types:` of its own — the CALLER does — so
-    the enumeration comes from this repository's own caller."""
-    repeatable = [
-        action
-        for action in _caller_review_actions()
-        if action not in _ONCE_PER_PR_ACTIONS
-    ]
-    assert repeatable, "expected the reviewer to subscribe to a repeatable action"
-    for action in repeatable:
-        work = tmp_path / action
-        work.mkdir()
-        _, run, _ = _run(
-            work,
-            action,
-            message="fix(ci): an ordinary follow-up, no opt-in",
-            review_states=("COMMENTED",),
-        )
-        assert run == "false", f"{action} re-read a PR whose one read is spent"
+    assert run == expected, proc.stdout
 
 
 def test_the_opt_in_label_buys_a_read_the_callers_own_guard_would_skip(
     tmp_path: Path,
 ) -> None:
     """A caller whose `if:` skips a PR class (a low-risk title, a bot author)
-    offers its authors a label instead. The label is the only path such a PR
-    has: it reaches no `opened` arm the caller filtered out, and `synchronize`
-    is filtered the same way. A review already on the PR does not spend it —
-    a human asked for this read."""
+    offers its authors a label instead. A review already on the PR does not
+    spend it — a human asked for this read after that review."""
     _, run, _ = _run(
-        tmp_path, "labeled", label="needs-auto-review", review_states=("COMMENTED",)
+        tmp_path,
+        "workflow_run",
+        label_added_at="2024-02-01T00:00:00Z",
+        review_states=("COMMENTED",),
+        expect_recheck="true",
     )
     assert run == "true"
 
 
-def test_an_unrelated_label_buys_nothing(tmp_path: Path) -> None:
-    """Every label edit fires the same event, so matching anything but the
-    opt-in name would spend a whole-diff read per label a maintainer adds."""
-    _, run, _ = _run(tmp_path, "labeled", label="documentation")
-    assert run == "false"
-
-
-def test_the_caller_names_which_label_opens_the_hatch(tmp_path: Path) -> None:
-    """The name is the caller's, because the skip notice that advertises it is
-    the caller's."""
+def test_a_label_a_later_read_answered_buys_nothing(tmp_path: Path) -> None:
+    """The label stays on the PR after its read, and every later trigger sees
+    it. A read submitted after the latest add has answered it, so the label
+    buys one read per add and not one per trigger."""
     _, run, _ = _run(
-        tmp_path, "labeled", label="please-review", review_label="please-review"
+        tmp_path,
+        "workflow_run",
+        label_added_at="2023-12-31T00:00:00Z",
+        review_states=("COMMENTED",),
     )
-    assert run == "true"
-
-
-def test_an_empty_label_name_is_not_a_wildcard(tmp_path: Path) -> None:
-    """A caller that passes an empty `review-label` gets the default, never a
-    matcher that answers true for the empty LABEL every other event carries."""
-    _, run, _ = _run(tmp_path, "labeled", label="", review_label="")
     assert run == "false"
 
 
-def test_synchronize_runs_on_keyword_in_subject(tmp_path: Path) -> None:
+def test_an_absent_label_buys_nothing(tmp_path: Path) -> None:
+    """The resolver reports no add time unless the review label is on the PR
+    now, so an unrelated label edit reaches here with nothing to answer."""
+    _, run, _ = _run(tmp_path, "workflow_run", review_states=("COMMENTED",))
+    assert run == "false"
+
+
+def test_a_trigger_runs_on_keyword_in_subject(tmp_path: Path) -> None:
     proc, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="[opus-review] revise the fan-out\n\nbody",
-        # The opt-in is bought deliberately ON TOP of a spent review, so it must
-        # never ask for the re-check that cancels a redundant read.
-        expect_recheck="false",
+        # The opt-in asks for the re-check too, and names itself, so the re-check
+        # asks whether a review covers this head rather than counting the budget.
+        expect_recheck="true",
     )
     assert proc.returncode == 0, proc.stderr
     assert run == "true"
 
 
-def test_synchronize_keyword_is_case_insensitive(tmp_path: Path) -> None:
-    _, run, _ = _run(tmp_path, "synchronize", message="[OPUS-REVIEW] please relook")
+def test_a_trigger_keyword_is_case_insensitive(tmp_path: Path) -> None:
+    _, run, _ = _run(tmp_path, "workflow_run", message="[OPUS-REVIEW] please relook")
     assert run == "true"
 
 
@@ -394,7 +328,7 @@ def test_a_push_after_any_verdict_is_not_re_read(tmp_path: Path, state: str) -> 
     [opus-review] opt-in buys another read."""
     proc, run, argv = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="fix(ci): address review",
         review_states=(state,),
     )
@@ -404,13 +338,13 @@ def test_a_push_after_any_verdict_is_not_re_read(tmp_path: Path, state: str) -> 
     assert "--paginate" in argv, "a PR can have more reviews than one page holds"
 
 
-def test_synchronize_keyword_wins_over_a_spent_review(tmp_path: Path) -> None:
+def test_a_trigger_keyword_wins_over_a_spent_review(tmp_path: Path) -> None:
     """An explicit [opus-review] opt-in runs a full re-read even though the one
     budgeted read is already spent — the opt-in is the ONLY thing that buys a
     second automated review, so it must fire before the spent-review check."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="[opus-review] big rework",
         review_states=("CHANGES_REQUESTED",),
     )
@@ -434,7 +368,7 @@ def test_a_merged_stacked_child_does_not_buy_a_fresh_read(
     trigger keyed on either cannot come back as a workaround for enforcement."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message=message,
         review_states=("COMMENTED",),
     )
@@ -459,35 +393,34 @@ def test_a_base_branch_merge_does_not_buy_a_fresh_read(
     which a loosened "Merge " prefix match would wrongly re-read."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message=message,
         review_states=("COMMENTED",),
     )
     assert run == "false"
 
 
-@pytest.mark.parametrize("action", ["opened", "ready_for_review"])
-def test_a_pr_based_on_a_feature_branch_is_still_reviewed(
-    tmp_path: Path, action: str
-) -> None:
+def test_a_pr_based_on_a_feature_branch_is_still_reviewed(tmp_path: Path) -> None:
     """A stacked child's base is another feature branch, not the default branch,
     and it is reviewed exactly like any other PR. Nothing in the decision reads
     the base ref, so a base guard added later — a `branches:` filter's
     equivalent — turns this red instead of silently leaving a whole class of PR
     unreviewed."""
-    _, run, _ = _run(tmp_path, action, base_ref="claude/ct-guest-app-name-resolution")
+    _, run, _ = _run(
+        tmp_path, "workflow_run", base_ref="claude/ct-guest-app-name-resolution"
+    )
     assert run == "true"
 
 
 def test_a_never_reviewed_push_on_a_feature_branch_base_still_reviews(
     tmp_path: Path,
 ) -> None:
-    """The same for the never-reviewed `synchronize` path: a stacked child that
-    opened while the reviewer produced nothing still gets its first pass on the
-    next push, whatever its base."""
+    """The same for a push to a never-read PR: a stacked child that opened while
+    the reviewer produced nothing still gets its first pass on the next push,
+    whatever its base."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="fix: ordinary push, no opt-in",
         review_states=(),
         base_ref="claude/ct-guest-app-name-resolution",
@@ -496,14 +429,13 @@ def test_a_never_reviewed_push_on_a_feature_branch_base_still_reviews(
     assert run == "true"
 
 
-def test_synchronize_runs_the_first_pass_when_no_review_exists(tmp_path: Path) -> None:
+def test_a_trigger_runs_the_first_pass_when_no_review_exists(tmp_path: Path) -> None:
     """A push to a PR the reviewer has NEVER reviewed runs the first pass.
 
-    This is the latch fix. The `opened` trigger is one-shot, so a first pass that
-    produced no review (a diff over prepare-pr-review-input.sh's MAX_DIFF_LINES
-    takes the oversized branch and posts a comment instead of a review; a
-    cancelled job does the same) consumed the only event that ever reviews a PR,
-    and nothing else re-arms it. PR #2688 opened at 32,746 diff lines, skipped
+    This is the latch fix. A first pass that produced no review (a diff over
+    prepare-pr-review-input.sh's MAX_DIFF_LINES takes the oversized branch and
+    posts a comment instead of a review; a cancelled job does the same) must not
+    be the only chance a PR gets, so the count of spent reads re-arms it. PR #2688 opened at 32,746 diff lines, skipped
     the read, and then decided run=false on every subsequent push even after the
     diff fell to 10,312 lines — permanently unreviewable.
 
@@ -512,7 +444,7 @@ def test_synchronize_runs_the_first_pass_when_no_review_exists(tmp_path: Path) -
     this push as the PR's only route to a first pass."""
     proc, run, argv = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="fix: ordinary push, no opt-in",
         review_states=(),
         # This read can race a review that is still generating, so the review job
@@ -525,7 +457,7 @@ def test_synchronize_runs_the_first_pass_when_no_review_exists(tmp_path: Path) -
     assert "graphql" in argv
 
 
-def test_synchronize_ignores_keyword_in_body_only(tmp_path: Path) -> None:
+def test_a_trigger_ignores_keyword_in_body_only(tmp_path: Path) -> None:
     """The opt-in must be in the commit TITLE (subject line); the keyword buried
     in the body does not re-trigger — matching the [breakout-ctf] title scope.
 
@@ -535,7 +467,7 @@ def test_synchronize_ignores_keyword_in_body_only(tmp_path: Path) -> None:
     exercising the title match at all."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="refactor: tidy things\n\nfollow-up [opus-review] later",
         review_states=("APPROVED",),
     )
@@ -554,7 +486,7 @@ def test_a_refused_commit_read_is_discarded_rather_than_searched(
     decide this run."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message='{"message":"[opus-review] is not permitted","status":"403"}',
         review_states=("APPROVED",),
         commits_fail=True,
@@ -562,7 +494,7 @@ def test_a_refused_commit_read_is_discarded_rather_than_searched(
     assert run == "false"
 
 
-def test_synchronize_gh_failure_does_not_review(tmp_path: Path) -> None:
+def test_a_trigger_gh_failure_does_not_review(tmp_path: Path) -> None:
     """A transient API failure yields run=false (no red, no spurious review),
     never a crash.
 
@@ -572,7 +504,7 @@ def test_synchronize_gh_failure_does_not_review(tmp_path: Path) -> None:
     review exists, so it keeps the fail-safe. Keying that trigger on the empty
     state alone (rather than on the query's exit status) would spend a full
     review on every push after any API blip."""
-    proc, run, _ = _run(tmp_path, "synchronize", fail=True)
+    proc, run, _ = _run(tmp_path, "workflow_run", fail=True)
     assert proc.returncode == 0, proc.stderr
     assert run == "false"
     assert "could not read" in proc.stdout, (
@@ -580,18 +512,22 @@ def test_synchronize_gh_failure_does_not_review(tmp_path: Path) -> None:
     )
 
 
-def test_synchronize_fetches_the_head_commit_by_sha(tmp_path: Path) -> None:
+def test_a_trigger_fetches_the_head_commit_by_sha(tmp_path: Path) -> None:
     """The lookup fetches the head commit DIRECTLY by SHA, not the PR-commits
     list (which the API caps at 250, dropping the head on a heavily-revised PR —
     the exact case this re-trigger serves). So the [opus-review] opt-in is read
     from exactly the tagged head, cap-immune."""
-    _, _, argv = _run(tmp_path, "synchronize", message="[opus-review] x")
+    _, _, argv = _run(tmp_path, "workflow_run", message="[opus-review] x")
     assert f"repos/owner/repo/commits/{HEAD_SHA}" in argv
     assert "/pulls/42/commits" not in argv, "must not use the 250-capped list"
 
 
-def test_unhandled_action_does_not_review(tmp_path: Path) -> None:
-    _, run, argv = _run(tmp_path, "reopened")
+@pytest.mark.parametrize("action", ["", "opened", "synchronize", "labeled"])
+def test_unhandled_action_does_not_review(tmp_path: Path, action: str) -> None:
+    """Only `workflow_run` and `dispatch` reach a decision. A pull request event
+    name here means a caller still on `pull_request_target`, and its event is
+    not something this script may read."""
+    _, run, argv = _run(tmp_path, action)
     assert run == "false"
     assert "graphql" not in argv, "an unhandled action must not read the reviews"
     assert "/commits/" not in argv, "an unhandled action must not read a commit"
@@ -658,7 +594,7 @@ def _run_real_jq(
             "GITHUB_OUTPUT": str(out_file),
             "GH_ARGV_FILE": str(argv_file),
             "GH_TOKEN": "fake",
-            "ACTION": "synchronize",
+            "ACTION": "workflow_run",
             "REPO": "owner/repo",
             "HEAD_SHA": HEAD_SHA,
             "PR": "42",
@@ -777,7 +713,7 @@ def test_a_higher_budget_buys_the_next_read(tmp_path: Path) -> None:
     max-reviews-per-pr to 2 gets a second whole-diff read on the next push."""
     proc, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         review_states=("COMMENTED",),
         max_reviews="2",
         expect_recheck="true",
@@ -792,7 +728,7 @@ def test_the_budget_stops_the_read_once_every_one_is_spent(tmp_path: Path) -> No
     the same answer here as the one-read budget and hide the counting entirely."""
     proc, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         review_states=("COMMENTED", "CHANGES_REQUESTED"),
         max_reviews="2",
     )
@@ -800,14 +736,11 @@ def test_the_budget_stops_the_read_once_every_one_is_spent(tmp_path: Path) -> No
     assert run == "false"
 
 
-def test_a_zero_budget_leaves_even_opened_unreviewed(tmp_path: Path) -> None:
-    """0 is how a caller turns the automatic reviewer off for every PR. `opened`
-    is the arm that would otherwise fire unconditionally, so it reads the budget
-    rather than the review list — no review can exist on a PR being opened."""
-    proc, run, argv = _run(tmp_path, "opened", max_reviews="0")
+def test_a_zero_budget_leaves_a_new_pr_unreviewed(tmp_path: Path) -> None:
+    """0 is how a caller turns the automatic reviewer off for every PR."""
+    proc, run, _ = _run(tmp_path, "workflow_run", max_reviews="0")
     assert proc.returncode == 0, proc.stderr
     assert run == "false"
-    assert argv.splitlines() == [], "the count is 0 by construction, not by query"
 
 
 def test_the_head_commit_opt_in_outranks_a_spent_budget(tmp_path: Path) -> None:
@@ -816,7 +749,7 @@ def test_the_head_commit_opt_in_outranks_a_spent_budget(tmp_path: Path) -> None:
     asks for a re-read, which is the case it exists for."""
     _, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="fix(gate): rework the closure [opus-review]",
         review_states=("APPROVED",),
         max_reviews="0",
@@ -843,7 +776,7 @@ def test_only_a_trusted_author_s_head_commit_opt_in_buys_a_read(
     label, which needs triage access, stays everyone else's way in."""
     proc, run, argv = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="[opus-review] another read please",
         review_states=("APPROVED",),
         association=association,
@@ -858,7 +791,7 @@ def test_an_unreadable_association_buys_no_read(tmp_path: Path) -> None:
     """A read that fails is not a trusted author: the opt-in is ignored."""
     proc, run, _ = _run(
         tmp_path,
-        "synchronize",
+        "workflow_run",
         message="[opus-review] x",
         review_states=("APPROVED",),
         association='"',
@@ -871,8 +804,8 @@ def test_the_review_label_outranks_a_spent_budget(tmp_path: Path) -> None:
     a human adding it has asked for this PR to be read."""
     _, run, _ = _run(
         tmp_path,
-        "labeled",
-        label="needs-auto-review",
+        "workflow_run",
+        label_added_at="2024-02-01T00:00:00Z",
         review_states=("APPROVED",),
         max_reviews="0",
     )
@@ -930,7 +863,7 @@ def test_a_zero_budget_decides_a_push_without_reading_the_reviews(
     GraphQL walk to reach an answer that cannot depend on it. The absent walk is
     what this test pins: `run == "false"` also holds with the short-circuit gone,
     because a count of 0 is not less than a budget of 0."""
-    _, run, argv = _run(tmp_path, "synchronize", max_reviews="0")
+    _, run, argv = _run(tmp_path, "workflow_run", max_reviews="0")
     assert run == "false"
     assert "graphql" not in argv, argv
 
@@ -952,18 +885,6 @@ def _workflow() -> dict:
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
 
-def _caller_review_actions() -> list[str]:
-    """The `github.event.action` values this repository's caller runs the
-    reusable reviewer on, read out of that job's own `if:` guard."""
-    doc = yaml.safe_load(CALLER_WORKFLOW.read_text(encoding="utf-8"))
-    guard = doc["jobs"]["review"]["if"]
-    actions = json.loads(
-        re.search(r"fromJSON\('(?P<events>\[[^']*\])'\)", guard).group("events")
-    )
-    assert actions, f"no event list in the caller's review guard: {guard}"
-    return actions
-
-
 def test_decide_reviews_every_pr() -> None:
     """Every PR reaches the decide script — no skips by title, author, or draft
     state. A real Claude read is the sign-off for every PR, including
@@ -972,12 +893,12 @@ def test_decide_reviews_every_pr() -> None:
     Drafts included: the ready-PR cap drafts most PRs within seconds of
     `opened`, so a `draft == false` here would hold every review until the work
     was finished."""
-    guard = " ".join(_workflow()["jobs"]["decide"]["if"].split())
-    assert guard == (
-        "github.event_name == 'pull_request_target' || inputs.pr-number != ''"
+    decide = _workflow()["jobs"]["decide"]
+    assert "if" not in decide, decide.get("if")
+    step = next(s for s in decide["steps"] if s.get("id") == "decide")
+    assert step["if"] == "steps.pr.outputs.found == 'true'", (
+        "the only skip is a head that is no longer an open PR's head"
     )
-    for dropped in ("'chore:'", "'style:'", "'release:'", "'Bot'", "'labeled'"):
-        assert dropped not in guard, f"decide must not skip on {dropped}"
 
 
 def test_no_auto_approve_job() -> None:
@@ -1023,9 +944,10 @@ def test_decide_step_passes_the_pr_number() -> None:
     push would buy a fresh whole-diff review."""
     steps = _workflow()["jobs"]["decide"]["steps"]
     decide = next(s for s in steps if s.get("id") == "decide")
-    assert decide["env"]["PR"] == (
-        "${{ inputs.pr-number || github.event.pull_request.number }}"
-    ), "a dispatch names its PR in the input; every other trigger in the payload"
+    assert (decide["env"]["PR"], decide["env"]["HEAD_SHA"]) == (
+        "${{ steps.pr.outputs.pr }}",
+        "${{ steps.pr.outputs.head_sha }}",
+    ), "the resolver names the PR and its head, for a dispatch and a trigger alike"
 
 
 def test_a_failed_read_still_reaches_the_gate_re_post() -> None:
@@ -1046,18 +968,15 @@ def test_the_read_job_outlasts_one_credential_attempt() -> None:
     assert doc["jobs"]["read"]["timeout-minutes"] * 60 > attempt + 5 * 60
 
 
-@pytest.mark.parametrize("action", ["opened", "ready_for_review", "synchronize"])
-def test_the_decision_never_asks_whether_the_pr_is_a_draft(
-    tmp_path: Path, action: str
-) -> None:
-    """A draft is decided exactly like a ready PR, on every event.
+def test_the_decision_never_asks_whether_the_pr_is_a_draft(tmp_path: Path) -> None:
+    """A draft is decided exactly like a ready PR.
 
     The only way the script could treat one differently is by asking, and
     `repos/owner/repo/pulls/42` is the one request that answers. The ready-PR
     cap drafts most PRs within seconds of `opened`, so a script that asked and
     deferred would hold the reviewer's feedback until the work was finished.
     """
-    _, run, argv = _run(tmp_path, action, review_states=())
+    _, run, argv = _run(tmp_path, "workflow_run", review_states=())
     assert run == "true"
     assert "pulls/42" not in argv, argv
 
@@ -1080,14 +999,15 @@ def test_only_github_set_fields_decide_the_caller_skip_set() -> None:
     reviewed by nobody and approved by the bot. Pinning the enumerated field set
     rather than banning the one spelling fails closed on the next arm of the same
     shape — `head.ref`, `body`, `labels` are all author-picked too.
+
+    The fields come from the resolver, which reads them from the API.
     """
     skip = _caller_skip_expression()
-    fields = set(
-        re.findall(r"github\.event\.pull_request\.(?P<field>[A-Za-z_.]+)", skip)
-    )
-    assert fields == {"draft", "head.repo.full_name", "user.type"}, (
+    fields = set(re.findall(r"steps\.pr\.outputs\.(?P<field>\w+)", skip))
+    assert fields == {"draft", "head_repo", "author_type"}, (
         f"only GitHub-set fields may decide the skip set: {skip}"
     )
+    assert "github.event" not in skip, skip
 
 
 def test_the_caller_skip_set_also_reads_the_head_commits() -> None:

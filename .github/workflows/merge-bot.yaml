@@ -10,27 +10,59 @@ name: Merge bot
 #   * arm auto-merge as usual, and this job re-arms it as the App;
 #   * add the `merge-bot` label, which also covers a PR whose checks are
 #     already green, where GitHub offers no auto-merge button.
-# The App's own re-arm fires `auto_merge_enabled` again; its sender is a Bot, so
-# the `if:` below ends the loop there.
+# The App's own re-arm fires `auto_merge_enabled` again. That run finds the PR
+# armed by the App, and merge-bot-arm.sh ends the loop there.
 #
-# SECURITY — pull_request_target is what keeps the App's private key away from
-# PR code: the workflow file and the one script it runs both come from the base
-# ref, and the checkout never fetches the PR head. The App merges through the
-# same required checks as anyone else; never register it as a ruleset bypass.
+# SECURITY — this workflow starts on `workflow_run` after merge-bot-trigger.yaml
+# completes. That keeps the App's private key away from PR code: GitHub reads
+# this file from the default branch, the one script it runs comes from there
+# too, and the checkout never fetches the PR head. The trigger run's own data
+# belongs to the pull request author, so the resolve job reads only the head
+# sha, branch and repository that GitHub sets, and asks the API for the rest.
+# The App merges through the same required checks as anyone else; never
+# register it as a ruleset bypass.
 
-on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] — base-only sparse checkout, no PR code run; see the header
-    types: [auto_merge_enabled, labeled]
+on: # zizmor: ignore[dangerous-triggers] — default-branch sparse checkout only; the run reads only GitHub-set head fields
+  workflow_run:
+    workflows: [Merge bot trigger]
+    types: [completed]
 
 permissions: {}
 
 jobs:
+  resolve:
+    name: Find the pull request the trigger run was for
+    if: vars.MERGE_BOT_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # sparse-checkout the trusted resolver
+      pull-requests: read # look the pull request up by its head
+      issues: read # read who added the merge-bot label
+    outputs:
+      found: ${{ steps.pr.outputs.found }}
+      pr: ${{ steps.pr.outputs.pr }}
+      label_added_by: ${{ steps.pr.outputs.label_added_by }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Find the pull request and who added the merge-bot label
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          LABEL: merge-bot
+        run: bash .github/scripts/resolve-workflow-run-pr.sh
+
   arm:
     name: Arm the merge as the merge-bot App
-    if: >-
-      vars.MERGE_BOT_CLIENT_ID != '' &&
-      github.event.sender.type == 'User' &&
-      (github.event.action == 'auto_merge_enabled' || github.event.label.name == 'merge-bot')
+    needs: resolve
+    if: needs.resolve.outputs.found == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -39,7 +71,7 @@ jobs:
       # Per job, so a run this `if:` skips never enters the group. Never
       # cancelled: a run stopped between the disable and the re-arm would leave
       # the PR with auto-merge off.
-      group: merge-bot-${{ github.event.pull_request.number }}
+      group: merge-bot-${{ needs.resolve.outputs.pr }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,8 +91,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr }}
           BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
-          EVENT_ACTION: ${{ github.event.action }}
-          SENDER: ${{ github.event.sender.login }}
+          LABEL_ADDER: ${{ needs.resolve.outputs.label_added_by }}
         run: bash .github/scripts/merge-bot-arm.sh

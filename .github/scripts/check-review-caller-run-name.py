@@ -15,7 +15,7 @@ dispatch run's name with `PR <number>`:
     run-name: Claude reviewers — PR ${{ inputs.pr }}
     run-name: Claude reviewers${{ inputs.pr && format(' — PR {0}', inputs.pr) || '' }}
 
-The second is the one a caller wants. A `pull_request_target` run has no
+The second is the one a caller wants. A `workflow_run` run has no
 `inputs.pr`, so its name stays plain, and only the dispatch runs the dispatcher
 filters for carry the suffix.
 

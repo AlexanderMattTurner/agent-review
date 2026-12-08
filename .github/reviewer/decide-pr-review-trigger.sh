@@ -2,8 +2,8 @@
 # kcov-exclude: a step body with a behavioral suite that runs the real script
 #   against stubbed CLIs on PATH, asserting branches without tracing a run.
 # Decide whether the PR reviewer (the `review` job in review.yaml) runs for this
-# pull_request_target event. Writes run=true/false to GITHUB_OUTPUT. The model is
-# the reusable workflow's `model` input and is not decided here.
+# pull request. Writes run=true/false to GITHUB_OUTPUT. The model is the reusable
+# workflow's `model` input and is not decided here.
 #
 # Budget: `max-reviews-per-pr` whole-diff reads per PR, 1 by default. A later push
 # is not re-read once they are spent. The review-findings gate holds the merge on
@@ -18,35 +18,42 @@
 # seconds of `opened`, so a reviewer that waited for `ready_for_review` gave feedback
 # only once the work was finished — when it is worth the least.
 #
-# Triggers: `opened` fires whenever the budget is at least 1. `ready_for_review` /
-# `synchronize` fire only when: (1) "[opus-review]" is in the head commit TITLE,
-# bounded to once per tagged commit, opted in by a PUSH alone, and only for a
-# trusted author (pr_author_facts); (2) the PR has spent
-# fewer reads than the budget, which re-arms `opened` after an incomplete read or a
-# cancelled job.
+# The `workflow_run` arm decides from the PR's STATE, never from the event that
+# started the trigger run: the author writes that trigger, so it can fire on any
+# event at any time. Each arm is bounded by what the API says has been read:
+#   (1) "[opus-review]" in the head commit TITLE, from a trusted author
+#       (pr_author_facts): one read per tagged head, so no review covers it yet;
+#   (2) the REVIEW_LABEL label on the PR: one read per time a person added it, so
+#       no read was submitted after LABEL_ADDED_AT;
+#   (3) the PR has spent fewer reads than the budget, which is the first read on
+#       `opened` and its re-arm after an incomplete read or a cancelled job.
+# Each emits recheck=true, because a run for a later event can decide the same
+# read while this one is still reading. `optin` names arm (1) or (2), so the
+# re-check asks that arm's question instead of the budget's.
 #
-# `dispatch` is the fourth arm and the only one that reads a PR twice: the sweep
+# `dispatch` is the other arm and the only one that reads a PR twice: the sweep
 # asks for the ACCUMULATED read of the pushes that landed after the covered head,
 # once the PR is otherwise ready to merge (dispatch-delta-review.sh owns that
 # question). It spends `max-delta-reviews-per-pr`, never the first-read budget, so
 # a delta read cannot starve a PR of its first pass. A dispatch for a PR nothing
 # has read yet is its FIRST read, under the first-read budget.
 #
-# Security: read under pull_request_target, so the untrusted head is never
-# checked out or executed, and matched only as fixed DATA strings (never eval).
+# Security: the untrusted head is never checked out or executed, and is matched
+# only as fixed DATA strings (never eval).
 #
-# Env: GH_TOKEN, ACTION, REPO, HEAD_SHA, PR, LABEL, REVIEW_LABEL,
-#      MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; READS_MARKED_FROM is optional.
-# On the `dispatch` arm HEAD_SHA is empty and read from the API instead: the run
-# carries no event payload, and the head to review is whichever one is live now.
+# Env: GH_TOKEN, ACTION (workflow_run or dispatch), REPO, HEAD_SHA, PR,
+#      REVIEW_LABEL, MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; LABEL_ADDED_AT
+#      (empty while the label is absent) and READS_MARKED_FROM are optional.
+# On the `dispatch` arm HEAD_SHA is empty and read from the API instead: the head
+# to review is whichever one is live now.
 set -euo pipefail
 
 KEYWORD="[opus-review]"
-# The label that asks for a review the caller's own `if:` would skip. A caller
-# that passes an empty one gets this default rather than a wildcard, because an
-# empty name matches the empty LABEL every other event carries.
+# The label that asks for a review the caller's own `if:` would skip.
 REVIEW_LABEL="${REVIEW_LABEL:-needs-auto-review}"
-LABEL="${LABEL:-}"
+# When the PR's latest add of REVIEW_LABEL happened, from the resolver; empty
+# while the label is absent.
+LABEL_ADDED_AT="${LABEL_ADDED_AT:-}"
 REVIEWER="github-actions[bot]"                   # posts with GITHUB_TOKEN, so every review from this bot is one whole-diff read of this PR
 export REVIEWER_LOGIN_BARE="${REVIEWER%'[bot]'}" # bare, since GraphQL omits the REST `[bot]` suffix
 
@@ -76,6 +83,7 @@ name="${REPO##*/}"
 # got.
 READ_KIND="first"
 SINCE=""
+OPTIN=""
 HEAD_SHA="${HEAD_SHA:-}"
 
 emit() { # $1 run, $2 reason, $3 recheck (default false)
@@ -87,11 +95,13 @@ emit() { # $1 run, $2 reason, $3 recheck (default false)
     echo "head_sha=$HEAD_SHA"
     echo "read=$READ_KIND"
     echo "since=$SINCE"
+    echo "optin=$OPTIN"
+    echo "label_at=$LABEL_ADDED_AT"
   } >>"$GITHUB_OUTPUT"
-  echo "decision: run=$run recheck=$recheck read=$READ_KIND head=${HEAD_SHA:-unknown} ($reason)"
+  echo "decision: run=$run recheck=$recheck read=$READ_KIND optin=${OPTIN:-none} head=${HEAD_SHA:-unknown} ($reason)"
 }
 
-case "$ACTION" in # `opened` is the ONLY unconditional arm — fires once per PR; the other two fire without limit
+case "$ACTION" in
 dispatch)
   # The accumulated read. The sweep already decided this PR is worth one; this
   # re-asks the two questions that can have changed since — is the covered head
@@ -138,74 +148,82 @@ dispatch)
   fi
   exit 0
   ;;
-opened)
-  # GitHub fires `opened` exactly once per PR, so no review can exist yet and the
-  # count is 0 by construction — the cap is read here, never the review list.
-  if [[ "$MAX_REVIEWS_PER_PR" -eq 0 ]]; then
-    emit false "$NO_BUDGET"
-  else
-    emit true "first review on opened"
-  fi
-  exit 0
+workflow_run)
+  # The resolver read HEAD_SHA from the API and checked it is the live head.
+  : "${HEAD_SHA:?HEAD_SHA required on the workflow_run arm}"
   ;;
-labeled)
-  # The on-demand hatch, for a caller whose own `if:` skips some PRs (a low-risk
-  # title, a bot author). Such a PR reaches no other arm, so without this the
-  # label a caller's skip notice offers starts nothing. A human adds the label,
-  # so it buys one read per add and needs no head-commit bound.
-  if [[ "$LABEL" == "$REVIEW_LABEL" ]]; then
-    emit true "the $REVIEW_LABEL label asks for a review"
-  else
-    emit false "'$LABEL' is not the $REVIEW_LABEL opt-in label"
-  fi
-  exit 0
-  ;;
-ready_for_review | synchronize) ;;
 *)
   emit false "no automatic review on '$ACTION'"
   exit 0
   ;;
 esac
 
-# Trigger 1: full re-read on [opus-review] in the head commit title, on a PUSH alone — the
-# push carries the tagged head, so one tagged commit buys exactly one read, where a toggle
-# carrying no new commit would buy one per toggle off a single head. Fetch that commit
-# DIRECTLY by SHA, not the PR-commits list, which the API caps at 250 even with --paginate: on
-# a heavily-revised PR the head falls off it and the opt-in silently fails.
-if [[ "$ACTION" == "synchronize" ]]; then
-  # A failed read is DISCARDED, not matched: empty the capture rather than
-  # suppressing the status. A non-2xx prints the API's own error body on STDOUT, so
-  # a bare `|| true` would leave that body in `message` and search it as the "commit
-  # subject", matching the keyword against a complaint. Only an empty subject makes
-  # the stated behaviour true: a transient commit-fetch failure opts nothing in, so
-  # no spurious re-review fires. Captured into a variable rather than piped to grep,
-  # whose early exit SIGPIPEs the still-writing `gh` under pipefail.
-  message="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.message' 2>/dev/null)" || message=""
-  subject="${message%%$'\n'*}"
-  # INVARIANT — this is what keeps an untrusted author from buying a paid read per
-  # push: the author writes the commit title, so only an author pr_author_facts
-  # trusts may opt in by it. Anyone else falls through to the budget below, and the
-  # review label, which needs triage access, stays their way in. A failed read
-  # counts as untrusted.
-  if grep -qiF "$KEYWORD" <<<"$subject"; then
-    facts="$(pr_author_facts "$REPO" "${PR:-}" 2>/dev/null)" || facts="null"
-    if [[ "$(jq -r '.trusted // false' <<<"$facts" 2>/dev/null)" == "true" ]]; then
-      emit true "$KEYWORD in head commit title"
+# Trigger 1: full re-read on [opus-review] in the head commit title. One tagged
+# head buys one read: once a review covers that head, the keyword buys nothing
+# more. Fetch that commit DIRECTLY by SHA, not the PR-commits list, which the API
+# caps at 250 even with --paginate: on a heavily-revised PR the head falls off it
+# and the opt-in silently fails.
+#
+# A failed read is DISCARDED, not matched: empty the capture rather than
+# suppressing the status. A non-2xx prints the API's own error body on STDOUT, so
+# a bare `|| true` would leave that body in `message` and search it as the "commit
+# subject", matching the keyword against a complaint. Only an empty subject makes
+# the stated behaviour true: a transient commit-fetch failure opts nothing in, so
+# no spurious re-review fires. Captured into a variable rather than piped to grep,
+# whose early exit SIGPIPEs the still-writing `gh` under pipefail.
+message="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.message' 2>/dev/null)" || message=""
+subject="${message%%$'\n'*}"
+# INVARIANT — this is what keeps an untrusted author from buying a paid read per
+# push: the author writes the commit title, so only an author pr_author_facts
+# trusts may opt in by it. Anyone else falls through to the budget below, and the
+# review label, which needs triage access, stays their way in. A failed read
+# counts as untrusted.
+if grep -qiF "$KEYWORD" <<<"$subject"; then
+  facts="$(pr_author_facts "$REPO" "${PR:-}" 2>/dev/null)" || facts="null"
+  if [[ "$(jq -r '.trusted // false' <<<"$facts" 2>/dev/null)" != "true" ]]; then
+    echo "ignoring $KEYWORD: the author's association is $(jq -r '.association // "unreadable"' <<<"$facts" 2>/dev/null), so only the $REVIEW_LABEL label opts this PR in"
+  else
+    covered_rc=0
+    covered="$(reviewer_reviews_ndjson "$owner" "$name" "${PR:-}" 2>/dev/null | reviews_cover_head "$HEAD_SHA")" || covered_rc=$?
+    if [[ "$covered_rc" -ne 0 ]]; then
+      emit false "could not read $REPO#${PR:-} reviews (rc=$covered_rc) — not reviewing rather than reading $HEAD_SHA a second time"
       exit 0
     fi
-    echo "ignoring $KEYWORD: the author's association is $(jq -r '.association // "unreadable"' <<<"$facts" 2>/dev/null), so only the $REVIEW_LABEL label opts this PR in"
+    if [[ "$covered" != "true" ]]; then
+      OPTIN="keyword"
+      emit true "$KEYWORD in head commit title" true
+      exit 0
+    fi
+    echo "ignoring $KEYWORD: a review already read $HEAD_SHA"
   fi
 fi
 
-# A budget of 0 is decided by the constant alone, so this arm pays no paginated read
-# either — the same short-circuit the `opened` arm takes for the same reason.
+# Trigger 2: the on-demand hatch, for a caller whose own `if:` skips some PRs (a
+# low-risk title, a bot author) and for a read the untrusted-author cap withheld.
+# A person adds the label, so it buys one read per add: a read submitted after
+# the latest add has answered it.
+if [[ -n "$LABEL_ADDED_AT" ]]; then
+  answered_rc=0
+  answered="$(real_reviewer_reviews "$owner" "$name" "${PR:-}" 2>/dev/null | reviews_since "$LABEL_ADDED_AT")" || answered_rc=$?
+  if [[ "$answered_rc" -ne 0 ]]; then
+    emit false "could not read $REPO#${PR:-} reviews (rc=$answered_rc) — not reviewing rather than guessing whether the $REVIEW_LABEL label was answered"
+    exit 0
+  fi
+  if [[ "$answered" != "true" ]]; then
+    OPTIN="label"
+    emit true "the $REVIEW_LABEL label, added at $LABEL_ADDED_AT, asks for a review" true
+    exit 0
+  fi
+  echo "the $REVIEW_LABEL label added at $LABEL_ADDED_AT was answered by a later read"
+fi
+
+# A budget of 0 is decided by the constant alone, so this arm pays no paginated read.
 if [[ "$MAX_REVIEWS_PER_PR" -eq 0 ]]; then
   emit false "$NO_BUDGET"
   exit 0
 fi
 
-# Consumed only by trigger 2, and run AFTER trigger 1 so a tagged push pays no paginated
-# GraphQL read it never uses. The exit STATUS is captured separately from the state, because
+# Consumed only by trigger 3. The exit STATUS is captured separately from the state, because
 # the two empty results mean opposite things: a successful "" is the strongest reason to
 # review (nobody ever looked), while a failed "" must keep the fail-safe of not reviewing.
 # Folded together they would review on every API blip, and a malformed jq filter would read as
@@ -219,23 +237,23 @@ spent="$(real_reviewer_reviews "$owner" "$name" "${PR:-}" 2>/dev/null)" || revie
 # branch below wrote a decision.
 [[ "$reviews_rc" -ne 0 ]] || count="$(jq -rs 'length' <<<"$spent")" || reviews_rc=$?
 
-# Trigger 2: any state — APPROVED, DISMISSED, or a still-live CHANGES_REQUESTED / COMMENTED —
+# Trigger 3: any state — APPROVED, DISMISSED, or a still-live CHANGES_REQUESTED / COMMENTED —
 # means the reviewer looked, so it spends one of the budgeted reads; past the budget only
-# `$KEYWORD` buys another pass. A count of 0 after a SUCCESSFUL query means no first pass ever
-# ran, so this event is it, which is what re-arms `opened` when `opened` spent no read (an
-# incomplete read, a cancelled job). Without that re-arm such a PR is never reviewed again.
+# `$KEYWORD` or the label buys another pass. A count of 0 after a SUCCESSFUL query means no
+# first pass ever ran, so this run is it: the first read of a new PR, and the re-arm when an
+# earlier read posted nothing (an incomplete read, a cancelled job).
 if [[ "$reviews_rc" -ne 0 ]]; then
   emit false "could not read $REPO#${PR:-} reviews (exhausted the retry ladder, rc=$reviews_rc) — not reviewing rather than guessing"
 elif [[ "$count" -lt "$MAX_REVIEWS_PER_PR" ]]; then
   # recheck=true: a still-generating review is invisible here; the review job re-asks after the
-  # concurrency group serializes behind it. An event inside the reviewer's own window would
+  # concurrency group serializes behind it. A run inside the reviewer's own window would
   # otherwise buy a second whole-diff read of the same head.
-  emit true "$REVIEWER has spent $count of $MAX_REVIEWS_PER_PR read(s) on this PR — running one on this $ACTION" true
+  emit true "$REVIEWER has spent $count of $MAX_REVIEWS_PER_PR read(s) on this PR — running one on $HEAD_SHA" true
 else
   # The latest verdict is read HERE alone, off the walk already in hand, because
   # only this message names it.
   latest="$(latest_of_reviews <<<"$spent")"
   state="$(jq -r '.state // ""' <<<"$latest")"
   reviewed_sha="$(jq -r '.reviewedSha // ""' <<<"$latest")"
-  emit false "$REVIEWER has spent all $MAX_REVIEWS_PER_PR read(s) on this PR (latest: $state, at ${reviewed_sha:-an unrecorded commit}) — a $ACTION is not re-read; push a commit titled $KEYWORD for a full re-read"
+  emit false "$REVIEWER has spent all $MAX_REVIEWS_PER_PR read(s) on this PR (latest: $state, at ${reviewed_sha:-an unrecorded commit}) — $HEAD_SHA is not re-read; push a commit titled $KEYWORD for a full re-read"
 fi

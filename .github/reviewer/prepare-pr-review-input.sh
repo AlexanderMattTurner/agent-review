@@ -328,7 +328,7 @@ if [[ -s "$report" ]]; then
 fi
 
 # PROBLEM CLASS — an author outside the repository spending the caller's credentials.
-# A fork's pull request gets a read under pull_request_target, and no size skips the
+# A fork's pull request gets a read with the caller's secrets, and no size skips the
 # read, so one huge pull request would start up to 256 parallel legs on the caller's
 # top model. INVARIANT — this refusal bounds that spend: past MAX_UNTRUSTED_READ_LEGS,
 # an author GitHub does not name OWNER, MEMBER or COLLABORATOR gets no read until the
