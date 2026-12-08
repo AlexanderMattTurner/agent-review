@@ -3,7 +3,6 @@ look the review job takes, inside its concurrency group, before spending a
 whole-diff read. Fail direction: an unanswerable query emits skip=false, because
 losing a read a possibly-unreviewed PR still owes is worse than one duplicate."""
 
-import json
 import subprocess
 from pathlib import Path
 
@@ -58,7 +57,9 @@ def _recheck(fake: FakeRepo, tmp_path: Path, env: dict[str, str]):
         for ln in out_file.read_text(encoding="utf-8").splitlines()
         if ln.startswith("skip=")
     ]
-    assert len(skips) == 1, f"expected exactly one skip= line, got {skips}: {proc.stderr}"
+    assert len(skips) == 1, (
+        f"expected exactly one skip= line, got {skips}: {proc.stderr}"
+    )
     return proc, skips[0], "\n".join(fake.calls())
 
 
@@ -137,7 +138,9 @@ def test_a_review_that_landed_while_we_queued_cancels_the_read(
     assert skip == "true"
     # FakeRepo refuses a reviews query that binds no `after:` cursor, so a read
     # that could not page would land on the fail-open instead.
-    assert "could not read" not in proc.stdout, "a PR can have more reviews than one page holds"
+    assert "could not read" not in proc.stdout, (
+        "a PR can have more reviews than one page holds"
+    )
 
 
 def test_still_unreviewed_runs_the_first_pass(tmp_path: Path) -> None:
@@ -562,7 +565,9 @@ COVERED = "1111111111111111111111111111111111111111"
 
 
 def _delta_body(head: str, read: str) -> str:
-    return f"{READ_MARKER} {coverage_stamp(head, 'ba5eba5e', '0e0e0e0e', read, 'whole')} "
+    return (
+        f"{READ_MARKER} {coverage_stamp(head, 'ba5eba5e', '0e0e0e0e', read, 'whole')} "
+    )
 
 
 def _run_bodies(
