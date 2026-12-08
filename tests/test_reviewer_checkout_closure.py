@@ -48,8 +48,9 @@ REVIEWER_SCRIPT_DEPS = {
         *GATE_DEPS,
     ),
     "approve-if-reviewer-hold-clear.sh": HOLD_CLEAR_DEPS,
-    "dispatch-delta-review-for-sha.sh": (
-        ".github/scripts/dispatch-delta-review-for-sha.sh",
+    "dispatch-delta-review-for-sha.mjs": (
+        ".github/scripts/dispatch-delta-review-for-sha.mjs",
+        ".github/reviewer/lib-github.mjs",
         *DELTA_DEPS,
     ),
     "sweep-reviewer-holds.sh": (

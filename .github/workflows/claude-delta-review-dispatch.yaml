@@ -115,7 +115,8 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            .github/scripts/dispatch-delta-review-for-sha.sh
+            .github/scripts/dispatch-delta-review-for-sha.mjs
+            .github/reviewer/lib-github.mjs
             .github/reviewer/dispatch-delta-review.sh
             .github/reviewer/review-findings-gate.sh
             .github/reviewer/lib/review-skip-set.bash
@@ -127,4 +128,4 @@ jobs:
             config/review-severities.json
           sparse-checkout-cone-mode: false
       - name: Ask for the accumulated review of each PR headed by this commit
-        run: bash .github/scripts/dispatch-delta-review-for-sha.sh
+        run: node .github/scripts/dispatch-delta-review-for-sha.mjs

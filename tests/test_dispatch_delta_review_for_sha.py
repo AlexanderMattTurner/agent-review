@@ -9,16 +9,19 @@ What it decides is WHICH pull requests a commit's event covers. Every readiness
 question stays in the dispatcher, so that is the only contract observed here.
 """
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT
+from tests._fake_github import _LocalGitHub
+from tests._helpers import REPO_ROOT, node_binary
 
-SCRIPT = REPO_ROOT / ".github" / "scripts" / "dispatch-delta-review-for-sha.sh"
+SCRIPT = REPO_ROOT / ".github" / "scripts" / "dispatch-delta-review-for-sha.mjs"
+# The GitHub client the script imports, at the path it imports it from.
+CLIENT = REPO_ROOT / ".github" / "reviewer" / "lib-github.mjs"
+CLIENT_REL = "../reviewer/lib-github.mjs"
 # The dispatcher, at the path this script runs it from — relative to its own
 # directory, because that is how it resolves it.
 DISPATCHER_REL = "../reviewer/dispatch-delta-review.sh"
@@ -44,6 +47,21 @@ def associated(
     }
 
 
+class _AssociatedPulls(_LocalGitHub):
+    """A GitHub that answers only the association read, paged, so a script that
+    grew a second kind of call meets the unmodelled 404 rather than a silently
+    satisfied answer."""
+
+    def __init__(self, tmp_path: Path, pulls: list[dict]):
+        self.pulls = pulls
+        super().__init__(tmp_path)
+
+    def resolve(self, method: str, path: str, body: dict) -> tuple[int, object] | None:
+        if method == "GET" and path == f"/api/v3/repos/owner/name/commits/{SHA}/pulls":
+            return 200, self.paged(path, self.pulls)
+        return None
+
+
 def run_dispatch(
     tmp_path: Path, pulls: list[dict], *, dispatcher_rc: int = 0, **env: str
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
@@ -51,17 +69,17 @@ def run_dispatch(
     `<PR> <SEVERITY_CONFIG basename>` line per dispatcher call, in call order.
 
     The dispatcher is a recording stand-in: it would spend real API calls and
-    start a real review, and its own readiness contract has its own suite. `gh`
-    is stubbed because the association read is a live API call, and it answers
-    only `gh api`, so a script that grew a second kind of call comes back empty
-    rather than silently satisfied.
+    start a real review, and its own readiness contract has its own suite. The
+    association read goes to a localhost GitHub, because it is a live API call.
     """
     sandbox = tmp_path / "scripts"
     sandbox.mkdir()
     shutil.copy(SCRIPT, sandbox / SCRIPT.name)
+    client = (sandbox / CLIENT_REL).resolve()
+    client.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(CLIENT, client)
     log = tmp_path / "dispatcher.log"
     stub = (sandbox / DISPATCHER_REL).resolve()
-    stub.parent.mkdir(parents=True, exist_ok=True)
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f'printf "%s %s\\n" "$PR" "$(basename "${{SEVERITY_CONFIG:-}}")" >> "{log}"\n'
@@ -70,29 +88,20 @@ def run_dispatch(
     )
     stub.chmod(0o755)
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (tmp_path / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
-    (bin_dir / "gh").write_text(
-        "#!/usr/bin/env bash\n"
-        f'[[ "$1" == "api" ]] && cat "{tmp_path}/pulls.json"\nexit 0\n',
-        encoding="utf-8",
-    )
-    (bin_dir / "gh").chmod(0o755)
-
-    res = subprocess.run(
-        ["bash", str(sandbox / SCRIPT.name)],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
-            "GH_REPO": "owner/name",
-            "SHA": SHA,
-            "REVIEW_WORKFLOW": "claude-review.yaml",
-            **env,
-        },
-    )
+    with _AssociatedPulls(tmp_path, pulls) as github:
+        res = subprocess.run(
+            [node_binary(), str(sandbox / SCRIPT.name)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                **github.env,
+                "GH_REPO": "owner/name",
+                "SHA": SHA,
+                "REVIEW_WORKFLOW": "claude-review.yaml",
+                **env,
+            },
+        )
     calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
     return res, calls
 

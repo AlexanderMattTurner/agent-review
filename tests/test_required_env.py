@@ -40,7 +40,7 @@ CASES = [
     ("approve-if-reviewer-hold-clear.sh", ["GH_REPO", "PR"]),
     ("sweep-reviewer-holds.sh", ["GH_REPO"]),
     (
-        "dispatch-delta-review-for-sha.sh",
+        "dispatch-delta-review-for-sha.mjs",
         ["GH_REPO", "SHA", "REVIEW_WORKFLOW"],
     ),
     # merge-delta reviewer + remerge-diff report suite
