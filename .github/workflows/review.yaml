@@ -405,7 +405,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ needs.decide.outputs.pr }}
           EVENT_HEAD_SHA: ${{ needs.decide.outputs.head_sha }}
-        run: bash "${REVIEWER_DIR}/recheck-pr-head-current.sh"
+        run: node "${REVIEWER_DIR}/recheck-pr-head-current.mjs"
 
       - name: Fetch and sanitize the untrusted PR input
         # Writes the sanitized files the agent reads, and ROUTES the review: a

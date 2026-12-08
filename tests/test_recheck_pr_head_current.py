@@ -1,4 +1,4 @@
-"""Behavioral tests for .github/reviewer/recheck-pr-head-current.sh — the review
+"""Behavioral tests for .github/reviewer/recheck-pr-head-current.mjs — the review
 job's last freshness look before the paid model read. Fail direction: an
 unanswerable query emits stale=false, because losing a read a possibly-unreviewed PR
 still owes is worse than one duplicate."""
@@ -7,9 +7,9 @@ import subprocess
 from pathlib import Path
 
 from tests._fake_github import FakePrStatus
-from tests._helpers import REPO_ROOT, workflow_jobs
+from tests._helpers import REPO_ROOT, node_binary, workflow_jobs
 
-SCRIPT = REPO_ROOT / ".github" / "reviewer" / "recheck-pr-head-current.sh"
+SCRIPT = REPO_ROOT / ".github" / "reviewer" / "recheck-pr-head-current.mjs"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "review.yaml"
 
 EVENT_HEAD = "aaaa111122223333aaaa111122223333aaaa1111"
@@ -23,29 +23,21 @@ def _run(
     fail: bool = False,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess, str]:
-    """Drive the REAL script with a `gh` stub answering the head read with
-    `live_sha` (or dying, when fail is set). The stub refuses any argv that is
-    not the expected single-field head read, so a typo'd command or jq path
-    cannot silently read as "empty head" and pass every test through the
-    fail-open arm. It stands in only for the two answers a real GitHub cannot be
-    driven to give — an exhausted retry ladder, and a successful read of nothing.
-    `test_the_head_read_runs_over_graphql` drives the real gh. Returns (proc, stale)."""
-    guard = (
-        'case "$*" in *"pr view 42"*"--json headRefOid"*"--jq .headRefOid"*) ;; '
-        "*) exit 9 ;; esac\n"
-    )
+    """Drive the REAL script against a localhost GitHub whose PR head is
+    `live_sha`, or which refuses every read when `fail` is set. An empty
+    `live_sha` is a read that succeeds and answers nothing. A test that brings
+    its own server passes its `env` instead. Returns (proc, stale)."""
     if env is None:
-        gh = tmp_path / "gh"
-        body = guard + (
-            "exit 7\n" if fail else f'printf "%s\\n" "{live_sha}"\n' if live_sha else ""
-        )
-        gh.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
-        gh.chmod(0o755)
-        env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "GH_TOKEN": "fake"}
+        with FakePrStatus(tmp_path, pr=42) as server:
+            server.head_sha = live_sha
+            if fail:
+                server.graphql_refusal = "fake GitHub: outage on the head read"
+                server.graphql_refusal_status = 502
+            return _run(tmp_path, env=server.env)
     out_file = tmp_path / "github_output"
     out_file.write_text("", encoding="utf-8")
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={
@@ -95,8 +87,8 @@ def test_empty_live_head_fails_toward_reviewing(tmp_path: Path) -> None:
 
 
 def test_the_head_read_runs_over_graphql(tmp_path: Path) -> None:
-    """Real gh against a localhost GitHub, which is the only thing that can say
-    which budget the read spends: gh resolves `pr view` over GraphQL, budgeted
+    """The script against a localhost GitHub, which is the only thing that can
+    say which budget the read spends: the head read runs over GraphQL, budgeted
     apart from the REST requests a push already exhausts. Both directions run
     here, so the answer is pinned as well as the route."""
     with FakePrStatus(tmp_path, pr=42) as server:
