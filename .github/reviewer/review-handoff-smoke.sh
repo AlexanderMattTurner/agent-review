@@ -17,7 +17,7 @@ leg)
   mkdir -p "$input"
   printf '{"summary":"stub","findings":[{"path":"%s.py","line":1,"severity":"blocking","title":"t"}]}\n' "$2" >"${input}/review.json"
   printf '{"type":"result","total_cost_usd":1,"model":"opus"}\n' >"${input}/cost.json"
-  bash .github/reviewer/stage-leg-review.sh "$2" "$input" "${RUNNER_TEMP}/leg-out"
+  node .github/reviewer/stage-leg-review.mjs "$2" "$input" "${RUNNER_TEMP}/leg-out"
   ;;
 fold)
   mkdir -p "$input"

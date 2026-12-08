@@ -643,7 +643,7 @@ jobs:
         # download for real on every PR that touches them; keep the three in step.
         env:
           LEG: ${{ matrix.leg }}
-        run: bash "${REVIEWER_DIR}/stage-leg-review.sh" "${LEG}" "${RUNNER_TEMP}/pr-input" "${RUNNER_TEMP}/leg-out"
+        run: node "${REVIEWER_DIR}/stage-leg-review.mjs" "${LEG}" "${RUNNER_TEMP}/pr-input" "${RUNNER_TEMP}/leg-out"
 
       - name: Hand the review to the post job
         # review.json and the cost number only. The execution log stays on this

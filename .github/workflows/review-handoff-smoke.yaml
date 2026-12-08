@@ -5,7 +5,7 @@ name: Review hand-off smoke
 # leg to the post job, so a layout change there merges unexercised.
 #
 # This runs that hand-off for real: each leg stages a stub review with
-# stage-leg-review.sh and uploads it as review.yaml's read job does, and each
+# stage-leg-review.mjs and uploads it as review.yaml's read job does, and each
 # fold downloads it as review.yaml's post job does, then runs
 # merge-shard-reviews.mjs and checks what it folded. The upload and download
 # `with:` blocks mirror review.yaml's; only the artifact prefix gains the case
@@ -32,7 +32,7 @@ jobs:
     uses: ./.github/workflows/decide-reusable.yaml
     with:
       # POSIX ERE, read by `grep -E` — no PCRE escapes (\d, \w, (?:…)).
-      paths-regex: '^\.github/(workflows/(review|review-handoff-smoke)\.yaml$|reviewer/(merge-shard-reviews|lib-review-cost|lib-cli-args)\.mjs$|reviewer/stage-leg-review\.sh$|reviewer/review-handoff-smoke\.sh$)'
+      paths-regex: '^\.github/(workflows/(review|review-handoff-smoke)\.yaml$|reviewer/(merge-shard-reviews|lib-review-cost|lib-cli-args|stage-leg-review)\.mjs$|reviewer/review-handoff-smoke\.sh$)'
 
   legs:
     name: Stage and upload a read leg (${{ matrix.case }} / ${{ matrix.leg }})
