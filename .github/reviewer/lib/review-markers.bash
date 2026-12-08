@@ -5,9 +5,8 @@
 # bound as bash variables from lib/shared-names.json.
 #
 # PROBLEM CLASS — a review marker spelled once in bash and again in JavaScript.
-# post-pr-review.mjs writes the severity and delta-read markers, and the bash
-# readers match them. Both sides read the one table, so a rename cannot leave a
-# reader looking for a string no writer emits.
+# lib-reviews.mjs and post-pr-review.mjs read the same table, so a rename cannot
+# leave a bash reader looking for a string no writer emits.
 #
 # The values are fixed data, so a missing file or key fails loudly here rather than
 # binding an empty marker that every `contains` test would match.
@@ -26,15 +25,7 @@ _review_marker() {
   DEGRADED_REVIEW_MARKER="$(_review_marker degraded_review)"
   INCOMPLETE_READ_MARKER="$(_review_marker incomplete_read)"
   UNPOSTED_FINDINGS_MARKER="$(_review_marker unposted_findings)"
-  READ_WITHHELD_MARKER="$(_review_marker read_withheld)"
   HOLD_THREAD_MARKER="$(_review_marker hold_thread)"
   AUTO_APPROVAL_MARKER="$(_review_marker automated_approval)"
   COVERAGE_MARKER_PREFIX="$(_review_marker coverage_prefix)"
-  DELTA_READ_FINDING_MARKER="$(_review_marker delta_read_finding)"
-  SEVERITY_MARKER_FORMAT="$(_review_marker severity_marker)"
-}
-
-# severity_marker <severity> — the marker line a finding of that severity carries.
-severity_marker() {
-  printf '%s\n' "${SEVERITY_MARKER_FORMAT//%s/$1}"
 }

@@ -1,21 +1,23 @@
-"""Behavioral tests for .github/reviewer/lib/pr-reviews.bash — the ONE PR review
-read every review-owing step goes through: the GraphQL document, the reviewer
-filter, and the latest-by-submittedAt fold.
+"""Behavioral tests for the PR review read: the GraphQL document, the reviewer
+filter, and the folds over it. The bash read (`reviewer_reviews_ndjson` in
+lib/pr-reviews.bash) still serves auto-approve-skipped-pr.sh, and the folds the
+gate, the dispatcher and the decide step ask live in lib-reviews.mjs, read by
+the Node client in lib-github.mjs.
 
-Nothing here is stubbed: the real helpers are sourced into bash and the real
-`gh` walks a localhost GitHub (FakePRReviews) that serves ONE review per page.
+Nothing here is stubbed: the bash helper runs under the real `gh`, the Node
+folds run over the real Node read, and both walk a localhost GitHub
+(FakePRReviews) that serves ONE review per page.
 That boundary is the point. The read's correctness is a PAGINATION property —
 page one of `reviews` is the OLDEST page — so a `gh` stub answering one page
 with no cursor would report that property from this file's own belief instead
 of from gh. The server also refuses a query that binds no cursor, so a
 `REVIEWS_QUERY` that lost its `$endCursor` reds every test here.
 
-Every other consumer of this library stubs `gh` at the argv level, because each
-drives a whole script whose other reads have no server. This file is where the
-shared read itself meets the real client.
+This file is where the shared read itself meets the real client.
 """
 
 # covers: .github/reviewer/lib/pr-reviews.bash
+# covers: .github/reviewer/lib-reviews.mjs
 
 import json
 import subprocess
@@ -23,9 +25,11 @@ import subprocess
 import pytest
 
 from tests._fake_github import FakePRReviews
-from tests._helpers import REPO_ROOT
+from tests._helpers import REPO_ROOT, coverage_stamp, node_binary
 
 LIB = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
+NODE_LIB = REPO_ROOT / ".github" / "reviewer" / "lib-reviews.mjs"
+NODE_CLIENT = REPO_ROOT / ".github" / "reviewer" / "lib-github.mjs"
 
 # The bot the reviewer posts as. GraphQL returns an app bot's login WITHOUT the
 # REST `[bot]` suffix, which is why the server's nodes carry the bare form.
@@ -42,12 +46,9 @@ def github(tmp_path):
         yield server
 
 
-def _call(
-    server: FakePRReviews, snippet: str, **env: str
-) -> subprocess.CompletedProcess:
-    """Run one read against the reviews this server holds. The snippet gets the
-    owner, name and PR number as "$2", "$3" and "$4"; `env` adds environment the
-    library reads, such as READS_MARKED_FROM."""
+def _call(server: FakePRReviews, snippet: str) -> subprocess.CompletedProcess:
+    """Run one bash read against the reviews this server holds. The snippet gets
+    the owner, name and PR number as "$2", "$3" and "$4"."""
     owner, name = server.repo.split("/")
     return subprocess.run(
         [
@@ -70,7 +71,6 @@ def _call(
             # itself still runs, so the exhausted-ladder path is the one
             # exercised.
             "RETRY_BASE_DELAY": "0",
-            **env,
         },
     )
 
@@ -81,23 +81,52 @@ def _ndjson(server: FakePRReviews) -> list[dict]:
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _latest(server: FakePRReviews, **env: str) -> str:
-    """What both consumers compute: the budget-spending reads, folded to the
-    newest one. `real_reviewer_reviews` and `latest_of_reviews` are separate so a
-    caller can count the same walk it folds."""
-    proc = _call(
-        server, 'real_reviewer_reviews "$2" "$3" "$4" | latest_of_reviews', **env
+def _node(
+    server: FakePRReviews, expression: str, **env: str
+) -> subprocess.CompletedProcess:
+    """Evaluate a JavaScript EXPRESSION over this server's reviews. It sees
+    lib-reviews.mjs as `m`, the reviewer's reviews as `reviews` (readReviews over
+    the real client), and the environment as `env`; stdout is its JSON."""
+    script = (
+        f"const m = await import({json.dumps(NODE_LIB.as_uri())});"
+        f" const {{ GitHub }} = await import({json.dumps(NODE_CLIENT.as_uri())});"
+        " const env = process.env;"
+        f" const reviews = await m.readReviews(new GitHub(), {json.dumps(server.repo)},"
+        f" {server.pr}, {json.dumps(REVIEWER)});"
+        f" process.stdout.write(JSON.stringify({expression}));"
     )
+    return subprocess.run(
+        [node_binary(), "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**server.env, "RETRY_BASE_DELAY": "0", **env},
+    )
+
+
+def _fold(server: FakePRReviews, expression: str, **env: str):
+    proc = _node(server, expression, **env)
     assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
+    return json.loads(proc.stdout)
+
+
+def _latest(server: FakePRReviews, **env: str) -> dict | None:
+    """The budget-spending reads, folded to the newest one, or None."""
+    return _fold(
+        server,
+        "m.latestReview(m.realReviewerReviews(reviews, env.READS_MARKED_FROM ?? ''))",
+        **env,
+    )
 
 
 def _spent(server: FakePRReviews, **env: str) -> int:
-    """How many reads the PR has spent — the count decide-pr-review-trigger.sh
+    """How many reads the PR has spent — the count decide-pr-review-trigger.mjs
     compares against `max-reviews-per-pr`."""
-    proc = _call(server, 'real_reviewer_reviews "$2" "$3" "$4" | jq -rs length', **env)
-    assert proc.returncode == 0, proc.stderr
-    return int(proc.stdout.strip())
+    return _fold(
+        server,
+        "m.realReviewerReviews(reviews, env.READS_MARKED_FROM ?? '').length",
+        **env,
+    )
 
 
 def test_the_read_walks_every_page_of_the_shared_query(github):
@@ -123,7 +152,7 @@ def test_the_fold_picks_the_latest_by_submitted_at_across_pages(github):
     github.add_review(body=_read("oldest"), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(body=_read("newest"), submitted_at="2026-07-09T00:00:00Z")
     github.add_review(body=_read("middle"), submitted_at="2026-07-05T00:00:00Z")
-    assert json.loads(_latest(github))["body"].startswith("newest")
+    assert _latest(github)["body"].startswith("newest")
 
 
 def test_a_body_less_review_comment_is_not_a_review(github):
@@ -132,7 +161,7 @@ def test_a_body_less_review_comment_is_not_a_review(github):
     one satisfies a reviewed-at-all condition vacuously."""
     github.add_review(**SYNTHESIZED)
     assert _ndjson(github) == []
-    assert _latest(github) == ""
+    assert _latest(github) is None
 
 
 def test_another_actors_review_is_not_the_reviewers(github):
@@ -151,7 +180,7 @@ def test_every_verdict_the_reviewer_posts_is_read(github, state):
 def test_a_dismissed_review_is_still_a_spent_read(github):
     """DISMISSED is deliberately NOT filtered here: a dismissed review still
     proves the one whole-diff read was spent, which is what
-    decide-pr-review-trigger.sh and recheck-pr-review-owed.sh ask."""
+    decide-pr-review-trigger.mjs and recheck-pr-review-owed.mjs ask."""
     github.add_review(state="DISMISSED")
     assert [r["state"] for r in _ndjson(github)] == ["DISMISSED"]
 
@@ -225,7 +254,7 @@ def test_the_stand_in_approval_does_not_spend_the_one_read(github):
         body=f"{_marker()}\nAutomated approval: this PR type isn't Claude-reviewed.",
         submitted_at="2026-07-01T00:00:00Z",
     )
-    assert _latest(github) == "", "a review nobody read does not spend the read"
+    assert _latest(github) is None, "a review nobody read does not spend the read"
 
 
 def test_the_gate_s_read_still_counts_the_stand_in_approval(github):
@@ -251,7 +280,7 @@ def test_a_real_review_after_a_stand_in_approval_still_spends_the_read(github):
         body=_read("the real read"),
         submitted_at="2026-07-02T00:00:00Z",
     )
-    assert json.loads(_latest(github))["body"].startswith("the real read")
+    assert _latest(github)["body"].startswith("the real read")
 
 
 def test_an_unmarked_bot_review_spends_no_read(github):
@@ -266,7 +295,7 @@ def test_an_unmarked_bot_review_spends_no_read(github):
         submitted_at="2026-07-01T00:00:00Z",
     )
     assert _spent(github) == 0
-    assert _latest(github) == ""
+    assert _latest(github) is None
 
 
 def test_an_older_reviewer_s_too_large_notice_spends_no_read(github):
@@ -318,7 +347,7 @@ def test_a_pre_cutover_stand_in_approval_still_spends_no_read(github):
         submitted_at="2026-07-01T00:00:00Z",
     )
     assert _spent(github, READS_MARKED_FROM="2026-09-10T00:00:00Z") == 0
-    assert _latest(github, READS_MARKED_FROM="2026-09-10T00:00:00Z") == ""
+    assert _latest(github, READS_MARKED_FROM="2026-09-10T00:00:00Z") is None
 
 
 @pytest.mark.parametrize(
@@ -328,9 +357,9 @@ def test_a_cutover_that_is_not_an_rfc3339_utc_timestamp_is_refused(github, value
     """The compare is lexicographic, so only UTC with no fraction orders correctly.
     Both malformed directions are silent: a value sorting high marks every review
     read (never reviewed again), one sorting low is a no-op the caller believes in."""
-    proc = _call(
+    proc = _node(
         github,
-        'require_reads_marked_from; real_reviewer_reviews "$2" "$3" "$4"',
+        "m.realReviewerReviews(reviews, m.requireReadsMarkedFrom(env)).length",
         READS_MARKED_FROM=value,
     )
     assert proc.returncode != 0, proc.stdout
@@ -338,15 +367,15 @@ def test_a_cutover_that_is_not_an_rfc3339_utc_timestamp_is_refused(github, value
 
 
 def test_an_empty_cutover_passes_the_check_it_opts_out_of(github):
-    proc = _call(github, "require_reads_marked_from", READS_MARKED_FROM="")
+    proc = _node(github, "m.requireReadsMarkedFrom(env)", READS_MARKED_FROM="")
     assert proc.returncode == 0, proc.stderr
 
 
 # ── The coverage stamp ────────────────────────────────────────────────────────
 #
 # Every posted review records WHICH head it read. These tests drive the same
-# producer post-pr-review.sh calls and the same readers the gate, the dispatcher
-# and the decide step call, against the real paginating server.
+# producer post-pr-review.sh calls and the same Node readers the gate, the
+# dispatcher and the decide step call, against the real paginating server.
 
 HEAD_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 HEAD_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -355,27 +384,9 @@ REVIEWER_SHA = "dddddddddddddddddddddddddddddddddddddddd"
 
 
 def _stamp(head: str, *, read: str = "first", scope: str = "whole") -> str:
-    """The stamp line, built by the library function post-pr-review.sh calls, so
-    a test never hand-writes the format the readers below parse."""
-    proc = subprocess.run(
-        [
-            "bash",
-            "-c",
-            'set -euo pipefail; source "$1"; coverage_stamp "$2" "$3" "$4" "$5" "$6"',
-            "_",
-            str(LIB),
-            head,
-            BASE,
-            REVIEWER_SHA,
-            read,
-            scope,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
+    """The stamp line, built by the producer post-pr-review.sh calls, so a test
+    never hand-writes the format the readers below parse."""
+    return coverage_stamp(head, BASE, REVIEWER_SHA, read, scope)
 
 
 def _stamped(head: str, *, read: str = "first", scope: str = "whole") -> str:
@@ -383,20 +394,12 @@ def _stamped(head: str, *, read: str = "first", scope: str = "whole") -> str:
     return f"{_read('findings')}\n{_stamp(head, read=read, scope=scope)}"
 
 
-def _coverage(server: FakePRReviews, **env: str) -> dict:
-    proc = _call(
-        server, 'reviewer_reviews_ndjson "$2" "$3" "$4" | coverage_of_reviews', **env
-    )
-    assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+def _coverage(server: FakePRReviews) -> dict:
+    return _fold(server, "m.coverageOf(reviews) ?? {}")
 
 
-def _deltas(server: FakePRReviews, **env: str) -> int:
-    proc = _call(
-        server, 'reviewer_reviews_ndjson "$2" "$3" "$4" | delta_reviews_count', **env
-    )
-    assert proc.returncode == 0, proc.stderr
-    return int(proc.stdout.strip())
+def _deltas(server: FakePRReviews) -> int:
+    return _fold(server, "m.deltaReviewsCount(reviews)")
 
 
 def test_a_stamped_review_names_the_head_base_and_reviewer_it_read(github):
@@ -477,12 +480,8 @@ def test_a_pr_with_no_review_at_all_reports_no_coverage(github):
     assert _deltas(github) == 0
 
 
-def _abandoned(server: FakePRReviews, **env: str) -> str:
-    proc = _call(
-        server, 'reviewer_reviews_ndjson "$2" "$3" "$4" | delta_read_abandoned', **env
-    )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
+def _abandoned(server: FakePRReviews) -> bool:
+    return _fold(server, "m.deltaReadAbandoned(reviews)")
 
 
 def test_a_give_up_notice_leaves_the_covered_head_and_its_time_alone(github):
@@ -519,11 +518,11 @@ def test_the_abandoned_read_is_terminal_whatever_the_budget(github):
     """The gate asks this instead of comparing the spent count to the budget. A
     notice counted as ONE spent read leaves a budget above 1 with room, so the
     gate waits for a read the dispatcher has already refused to ask for again."""
-    assert _abandoned(github) == "false"
+    assert _abandoned(github) is False
     github.add_review(body=_stamped(HEAD_A), submitted_at="2026-07-01T00:00:00Z")
-    assert _abandoned(github) == "false"
+    assert _abandoned(github) is False
     github.add_review(
         body=f"abandoned\n{_stamp(HEAD_A, read='delta', scope='failed')}",
         submitted_at="2026-07-02T00:00:00Z",
     )
-    assert _abandoned(github) == "true"
+    assert _abandoned(github) is True
