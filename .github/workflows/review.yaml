@@ -365,7 +365,7 @@ jobs:
           HEAD_SHA: ${{ needs.decide.outputs.head_sha }}
           LABEL_ADDED_AT: ${{ needs.decide.outputs.label_at }}
           READS_MARKED_FROM: ${{ inputs.reads-marked-from }}
-        run: bash "${REVIEWER_DIR}/recheck-pr-review-owed.sh"
+        run: node "${REVIEWER_DIR}/recheck-pr-review-owed.mjs"
 
       - name: Set up Node and the input sanitizer
         if: steps.recheck.outputs.skip != 'true'
@@ -459,7 +459,7 @@ jobs:
   # review-ladder.py carries the ladder state between them. One leg per shard,
   # or the one `whole` leg; every leg runs the same prompt and ladder.
   read:
-    # The PR number is what recheck-pr-review-owed.sh attributes a live read by:
+    # The PR number is what recheck-pr-review-owed.mjs attributes a live read by:
     # a `workflow_run` run names no pull request of its own.
     name: Claude PR review (read) of PR ${{ needs.decide.outputs.pr }}
     needs: [decide, prepare]

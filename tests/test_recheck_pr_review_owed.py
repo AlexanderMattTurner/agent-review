@@ -1,4 +1,4 @@
-"""Behavioral tests for .github/reviewer/recheck-pr-review-owed.sh — the second
+"""Behavioral tests for .github/reviewer/recheck-pr-review-owed.mjs — the second
 look the review job takes, inside its concurrency group, before spending a
 whole-diff read. Fail direction: an unanswerable query emits skip=false, because
 losing a read a possibly-unreviewed PR still owes is worse than one duplicate."""
@@ -9,15 +9,57 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers import REPO_ROOT, reviewer_marker, workflow_jobs
+from tests._fake_github import FakeRepo
+from tests._helpers import (
+    REPO_ROOT,
+    coverage_stamp,
+    node_binary,
+    reviewer_marker,
+    workflow_jobs,
+)
 
 #: What makes a fixture review count against MAX_REVIEWS_PER_PR.
 READ_MARKER = reviewer_marker("WHOLE_DIFF_READ_MARKER")
 
-SCRIPT = REPO_ROOT / ".github" / "reviewer" / "recheck-pr-review-owed.sh"
+SCRIPT = REPO_ROOT / ".github" / "reviewer" / "recheck-pr-review-owed.mjs"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "review.yaml"
 
 OWN_RUN_ID = 111
+
+
+def _recheck(fake: FakeRepo, tmp_path: Path, env: dict[str, str]):
+    """Run the real script against `fake`. Returns (proc, skip, requests): the
+    requests as one `METHOD /path` line each, from the server's own log."""
+    out_file = tmp_path / "github_output"
+    out_file.write_text("", encoding="utf-8")
+    proc = subprocess.run(
+        [node_binary(), str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env={
+            **fake.env,
+            "GITHUB_OUTPUT": str(out_file),
+            "REPO": "owner/repo",
+            "PR": "42",
+            "GITHUB_RUN_ID": str(OWN_RUN_ID),
+            "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/review.yaml@refs/heads/main",
+            # Only the delay is test-tuned, so the fail cases still exercise the
+            # real "ladder exhausted" path.
+            "RETRY_BASE_DELAY": "0",
+            # The script takes no default of its own — review.yaml's input owns
+            # the number — so every run names one.
+            "MAX_REVIEWS_PER_PR": "1",
+            "MAX_DELTA_REVIEWS_PER_PR": "1",
+            **env,
+        },
+    )
+    skips = [
+        ln.split("=", 1)[1]
+        for ln in out_file.read_text(encoding="utf-8").splitlines()
+        if ln.startswith("skip=")
+    ]
+    assert len(skips) == 1, f"expected exactly one skip= line, got {skips}: {proc.stderr}"
+    return proc, skips[0], "\n".join(fake.calls())
 
 
 def _run(
@@ -37,104 +79,49 @@ def _run(
     label_added_at: str = "",
     review_shas: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess, str, str]:
-    """Drive the REAL script with a `gh` stub answering the shared reviews query
-    with one NDJSON node per entry in `review_states`, oldest first (nothing at
-    all for an empty tuple — how "never reviewed" reaches the script), the
-    workflow-runs listing with `runs`, and each per-run jobs listing with `jobs`
-    — one list for every run, or a list per run id (the script's own jq does the
-    filtering). `review_shas` names the commit each review read. The number of
-    entries is what the script compares against MAX_REVIEWS_PER_PR. Returns
-    (proc, skip, argv)."""
-    gh = tmp_path / "gh"
-    nodes = "".join(
-        "printf '"
-        f'{{"state":"{state}","body":"read {n} {READ_MARKER}",'
-        f'"submittedAt":"2024-01-{n + 1:02d}T00:00:00Z",'
-        f'"reviewId":"{n + 1}","reviewedSha":"{sha}"}}'
-        "\\n' ; "
+    """Drive the REAL script against a localhost GitHub holding one reviewer read
+    per entry in `review_states`, oldest first (none at all for an empty tuple —
+    how "never reviewed" reaches the script), the workflow-runs listing `runs`,
+    and each run's jobs listing `jobs` — one list for every run, or a list per
+    run id (the script does the filtering). `review_shas` names the commit each
+    review read. `fail` makes every request answer 502; `fail_runs` and
+    `fail_jobs` refuse one route. Returns (proc, skip, requests)."""
+    with FakeRepo(tmp_path) as fake:
         for n, (state, sha) in enumerate(
             zip(review_states, review_shas or ("c0ffee",) * len(review_states))
-        )
-    )
-    runs_arm = "exit 7" if fail_runs else 'cat "$RUNS_JSON_FILE"'
-    # The run id sits between `actions/runs/` and `/jobs`; a run with no list of
-    # its own gets the shared one.
-    jobs_arm = (
-        "exit 7"
-        if fail_jobs
-        else 'id="${*##*actions/runs/}"; id="${id%%/jobs*}"; '
-        'f="$JOBS_DIR/$id.json"; [[ -f "$f" ]] || f="$JOBS_JSON_FILE"; cat "$f"'
-    )
-    gh.write_text(
-        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$GH_ARGV_FILE"\n'
-        + (
-            "exit 7\n"
-            if fail
-            else (
-                f'case "$*" in\n*graphql*) {nodes} ;;\n'
-                f"*/jobs*) {jobs_arm} ;;\n"
-                f"*actions/workflows*) {runs_arm} ;;\n*) ;;\nesac\n"
+        ):
+            fake.add_review(
+                state=state,
+                body=f"read {n} {READ_MARKER}",
+                submitted_at=f"2024-01-{n + 1:02d}T00:00:00Z",
+                commit=sha,
+                review_id=n + 1,
             )
-        ),
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    (tmp_path / "runs.json").write_text(
-        json.dumps({"workflow_runs": runs or []}), encoding="utf-8"
-    )
-    jobs_dir = tmp_path / "jobs"
-    jobs_dir.mkdir(exist_ok=True)
-    per_run = jobs if isinstance(jobs, dict) else {}
-    for run_id, run_jobs in per_run.items():
-        (jobs_dir / f"{run_id}.json").write_text(
-            json.dumps({"jobs": run_jobs}), encoding="utf-8"
+        fake.workflow_runs = runs or []
+        if isinstance(jobs, dict):
+            fake.run_jobs = jobs
+        else:
+            fake.run_jobs = {r["id"]: jobs or [] for r in fake.workflow_runs}
+        if fail:
+            fake.flaky = 10**6
+        if fail_runs:
+            fake.refuse("runs")
+        if fail_jobs:
+            fake.refuse("jobs")
+        return _recheck(
+            fake,
+            tmp_path,
+            {
+                "OPTIN": optin,
+                "HEAD_SHA": head_sha,
+                "LABEL_ADDED_AT": label_added_at,
+                "MAX_REVIEWS_PER_PR": max_reviews,
+                "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
+                # Which budget the run is spending. `first` is the push-driven
+                # read; `delta` is the dispatched accumulated one.
+                "READ_KIND": read_kind,
+            },
         )
-    (tmp_path / "jobs.json").write_text(
-        json.dumps({"jobs": [] if isinstance(jobs, dict) else jobs or []}),
-        encoding="utf-8",
-    )
-    out_file = tmp_path / "github_output"
-    out_file.write_text("", encoding="utf-8")
-    argv_file = tmp_path / "gh_argv"
-    argv_file.write_text("", encoding="utf-8")
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": f"{tmp_path}:/usr/bin:/bin",
-            "GITHUB_OUTPUT": str(out_file),
-            "GH_ARGV_FILE": str(argv_file),
-            "RUNS_JSON_FILE": str(tmp_path / "runs.json"),
-            "JOBS_JSON_FILE": str(tmp_path / "jobs.json"),
-            "JOBS_DIR": str(jobs_dir),
-            "GH_TOKEN": "fake",
-            "REPO": "owner/repo",
-            "PR": "42",
-            "OPTIN": optin,
-            "HEAD_SHA": head_sha,
-            "LABEL_ADDED_AT": label_added_at,
-            "GITHUB_RUN_ID": str(OWN_RUN_ID),
-            "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/review.yaml@refs/heads/main",
-            # Only the delay is test-tuned, so the fail cases still exercise the
-            # real "ladder exhausted" path.
-            "RETRY_BASE_DELAY": "0",
-            # The script takes no default of its own — review.yaml's input owns
-            # the number — so every run names one.
-            "MAX_REVIEWS_PER_PR": max_reviews,
-            "MAX_DELTA_REVIEWS_PER_PR": max_delta_reviews,
-            # Which budget the run is spending. `first` is the push-driven read;
-            # `delta` is the dispatched accumulated one.
-            "READ_KIND": read_kind,
-        },
-    )
-    skips = [
-        ln.split("=", 1)[1]
-        for ln in out_file.read_text(encoding="utf-8").splitlines()
-        if ln.startswith("skip=")
-    ]
-    assert len(skips) == 1, f"expected exactly one skip= line, got {skips}"
-    return proc, skips[0], argv_file.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -145,10 +132,12 @@ def test_a_review_that_landed_while_we_queued_cancels_the_read(
 ) -> None:
     """Any submitted state counts — the budget is one whole-diff read, not one
     of a particular verdict (DISMISSED is spent too, matching decide)."""
-    proc, skip, argv = _run(tmp_path, review_states=(state,))
+    proc, skip, _ = _run(tmp_path, review_states=(state,))
     assert proc.returncode == 0, proc.stderr
     assert skip == "true"
-    assert "--paginate" in argv, "a PR can have more reviews than one page holds"
+    # FakeRepo refuses a reviews query that binds no `after:` cursor, so a read
+    # that could not page would land on the fail-open instead.
+    assert "could not read" not in proc.stdout, "a PR can have more reviews than one page holds"
 
 
 def test_still_unreviewed_runs_the_first_pass(tmp_path: Path) -> None:
@@ -182,7 +171,7 @@ def test_the_budget_must_be_passed_in(tmp_path: Path) -> None:
     """No default here either: review.yaml's input owns the number, and a
     default in this script could disagree with decide's on the same event."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         # Everything else the script requires, so the budget is the only thing
@@ -202,12 +191,12 @@ def test_the_budget_must_be_passed_in(tmp_path: Path) -> None:
 def test_a_leading_zero_budget_is_refused_rather_than_read_as_octal(
     tmp_path: Path,
 ) -> None:
-    """`[[ -ge ]]` evaluates arithmetically, and bash reads `08` as octal with an
-    invalid digit: the comparison errors and answers false, so this script would
-    review while decide, whose comparison runs the other way, would not. Both
-    read the budget through one helper so one refusal covers both."""
+    """A leading zero is the spelling a shell reads as octal, so two readers of
+    `08` can disagree about the budget: one script would review while decide
+    would not. Both read the budget through one helper, so one refusal covers
+    both."""
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={
@@ -482,7 +471,7 @@ def test_an_opt_in_yields_to_a_read_already_in_flight(tmp_path: Path) -> None:
 
 def test_an_unknown_opt_in_fails_loud(tmp_path: Path) -> None:
     proc = subprocess.run(
-        ["bash", str(SCRIPT)],
+        [node_binary(), str(SCRIPT)],
         capture_output=True,
         text=True,
         env={
@@ -573,23 +562,7 @@ COVERED = "1111111111111111111111111111111111111111"
 
 
 def _delta_body(head: str, read: str) -> str:
-    lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
-    return subprocess.run(
-        [
-            "bash",
-            "-c",
-            'set -euo pipefail; source "$1";'
-            ' printf "%s " "$WHOLE_DIFF_READ_MARKER";'
-            ' coverage_stamp "$2" ba5eba5e 0e0e0e0e "$3" whole',
-            "_",
-            str(lib),
-            head,
-            read,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.replace("\n", " ")
+    return f"{READ_MARKER} {coverage_stamp(head, 'ba5eba5e', '0e0e0e0e', read, 'whole')} "
 
 
 def _run_bodies(
@@ -597,67 +570,17 @@ def _run_bodies(
 ) -> tuple[subprocess.CompletedProcess, str, str]:
     """`_run` drives review STATES; these cases need specific review BODIES,
     which is where the coverage stamp lives."""
-    nodes = "".join(
-        "printf '"
-        + json.dumps(
-            {
-                "state": "COMMENTED",
-                "body": body,
-                "submittedAt": f"2024-01-{n + 1:02d}T00:00:00Z",
-                "reviewId": str(n + 1),
-                "reviewedSha": COVERED,
-            }
-        ).replace("'", "'\\''")
-        + "\\n' ; "
-        for n, body in enumerate(bodies)
-    )
-    gh = tmp_path / "gh"
-    gh.write_text(
-        "#!/usr/bin/env bash\n"
-        'printf "%s\\n" "$*" >>"$GH_ARGV_FILE"\n'
-        'case "$*" in\n'
-        f"*graphql*) {nodes} ;;\n"
-        '*/jobs*) cat "$JOBS_JSON_FILE" ;;\n'
-        '*actions/workflows*) cat "$RUNS_JSON_FILE" ;;\n'
-        "*) ;;\nesac\n",
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    (tmp_path / "runs.json").write_text(
-        json.dumps({"workflow_runs": []}), encoding="utf-8"
-    )
-    (tmp_path / "jobs.json").write_text(json.dumps({"jobs": []}), encoding="utf-8")
-    out_file = tmp_path / "github_output"
-    out_file.write_text("", encoding="utf-8")
-    proc = subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": f"{tmp_path}:/usr/bin:/bin",
-            "GITHUB_OUTPUT": str(out_file),
-            "GH_ARGV_FILE": str(tmp_path / "gh_argv"),
-            "RUNS_JSON_FILE": str(tmp_path / "runs.json"),
-            "JOBS_JSON_FILE": str(tmp_path / "jobs.json"),
-            "GH_TOKEN": "fake",
-            "REPO": "owner/repo",
-            "PR": "42",
-            "GITHUB_RUN_ID": str(OWN_RUN_ID),
-            "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/review.yaml@main",
-            "RETRY_BASE_DELAY": "0",
-            "MAX_REVIEWS_PER_PR": "1",
-            "MAX_DELTA_REVIEWS_PER_PR": "1",
-            **kwargs,
-        },
-    )
+    with FakeRepo(tmp_path) as fake:
+        for n, body in enumerate(bodies):
+            fake.add_review(
+                body=body,
+                submitted_at=f"2024-01-{n + 1:02d}T00:00:00Z",
+                commit=COVERED,
+                review_id=n + 1,
+            )
+        proc, skip, requests = _recheck(fake, tmp_path, kwargs)
     assert proc.returncode == 0, proc.stderr
-    skips = [
-        ln.split("=", 1)[1]
-        for ln in out_file.read_text(encoding="utf-8").splitlines()
-        if ln.startswith("skip=")
-    ]
-    assert len(skips) == 1, skips
-    return proc, skips[0], (tmp_path / "gh_argv").read_text(encoding="utf-8")
+    return proc, skip, requests
 
 
 def test_a_spent_first_read_does_not_cancel_the_accumulated_one(
