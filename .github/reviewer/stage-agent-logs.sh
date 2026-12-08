@@ -29,8 +29,10 @@ if [[ -z "${LOGS_PATH:-}" ]]; then
   exit 0
 fi
 
-# The interpreter is resolved by PATH-INDEPENDENT path: claude-code-action PREPENDS
-# /usr/bin to $GITHUB_PATH, so later steps see a python3 with no agent-sanitizer.
+# The interpreter is resolved by PATH-INDEPENDENT path: claude-code-action APPENDS
+# /usr/bin to $GITHUB_PATH, which puts it first on PATH, so later steps see a python3 with no
+# agent-sanitizer. An explicit PYTHON outranks both: a caller whose workspace venv is
+# untrusted points it at a trusted one.
 if [[ -z "${PYTHON:-}" ]]; then
   PYTHON="${REPO_ROOT:?REPO_ROOT is required}/.venv/bin/python3"
   if [[ ! -x ${PYTHON} ]]; then

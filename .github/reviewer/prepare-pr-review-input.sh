@@ -269,9 +269,11 @@ if [[ -s "$report" ]]; then
   echo "sanitizer neutralized injection-shaped content; see ${report}" >&2
 fi
 
+# Size routing below happens AFTER sanitization and elision, so the shards are slices of exactly
+# what the reviewer would otherwise read.
 # PROBLEM CLASS — an author outside the repository spending the caller's credentials.
 # INVARIANT — this refusal bounds that spend: past MAX_UNTRUSTED_READ_LEGS, an
-# untrusted author gets no read until the pull request carries REVIEW_LABEL, which
+# author GitHub does not name OWNER, MEMBER or COLLABORATOR gets no read until the pull request carries REVIEW_LABEL, which
 # only a person with triage access can add. The gate holds on the withheld read.
 withhold_untrusted_fan_out() {
   local legs="$1" facts association

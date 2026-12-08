@@ -6,7 +6,8 @@
 #
 # Budget: `max-reviews-per-pr` whole-diff reads per PR. A later push is not re-read
 # once they are spent; [opus-review] is the escape valve. Runs for every PR whatever
-# its base, and a DRAFT is reviewed like any other PR.
+# its base, so a stacked child cannot merge with the gate red. A DRAFT is reviewed because the
+# ready-PR cap drafts most PRs within seconds of `opened`.
 #
 # Triggers: `opened` fires whenever the budget is at least 1. `ready_for_review` /
 # `synchronize` fire only when: (1) "[opus-review]" is in the head commit TITLE,
@@ -140,6 +141,7 @@ esac
 # Trigger 1: full re-read on [opus-review] in the head commit title, on a PUSH alone, so
 # one tagged commit buys one read. Fetch the commit by SHA: the PR-commits list caps at 250.
 if [[ "$ACTION" == "synchronize" ]]; then
+  # Captured, not piped to grep, whose early exit SIGPIPEs the still-writing gh under pipefail.
   # A failed read is DISCARDED: a non-2xx prints the API's error body on STDOUT,
   # which must not be searched as the commit subject.
   message="$(gh api "repos/$REPO/commits/$HEAD_SHA" --jq '.commit.message' 2>/dev/null)" || message=""

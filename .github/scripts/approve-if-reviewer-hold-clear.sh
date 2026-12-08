@@ -76,7 +76,9 @@ fi
 
 # A thread belongs to the current hold when the review that opened its root
 # comment came AFTER the previous real review. The hold itself is the wrong
-# boundary: the degraded path posts its finding comments before its review.
+# boundary: the degraded path posts its finding comments before its review. The root
+# comment's createdAt is no boundary either: a comment drafted into a pending review is
+# created BEFORE that review is submitted.
 thread_in_hold='((.comments.nodes[0].pullRequestReview.submittedAt // "") > env.CYCLE_START)'
 
 # `unresolved` spans the whole PR; the other two are scoped to this hold.

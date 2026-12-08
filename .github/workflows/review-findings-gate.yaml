@@ -144,7 +144,7 @@ jobs:
       - name: Remove the re-check command label
         # UNCONDITIONAL and FIRST: a displaced `labeled` run executes zero steps,
         # so the surviving run of the same head frees the label. A 404 is the
-        # no-op case; any other failure leaves the label stuck, so it warns.
+        # no-op case (gh renders the status as "(HTTP 404)"; the body text varies by endpoint, so match the code); any other failure leaves the label stuck, so it warns.
         run: |
           if ! out="$(gh api -X DELETE "repos/${GH_REPO}/issues/${PR}/labels/${RECHECK_LABEL}" 2>&1)"; then
             case "$out" in

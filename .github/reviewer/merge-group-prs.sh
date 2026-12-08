@@ -26,7 +26,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-ci-retry.sh"
 : "${MG_HEAD_SHA:?MG_HEAD_SHA required}"
 : "${MG_REF:?MG_REF required}"
 
-# The ref's own number is the floor, kept whatever the queue listing says. ANCHORED
+# The ref's own number is the floor, kept whatever the queue listing says: the queue builds the
+# head commit itself, so the API may associate no pull request with it. ANCHORED
 # to the ref's final component: an unanchored match reads `feature/pr-123-work`.
 if [[ ! "$MG_REF" =~ /pr-([0-9]+)-[0-9a-fA-F]+$ ]]; then
   echo "cannot parse a pull request number from merge-group ref '${MG_REF}'" >&2

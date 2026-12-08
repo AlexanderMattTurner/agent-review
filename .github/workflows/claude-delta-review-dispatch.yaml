@@ -5,7 +5,7 @@ name: Claude accumulated-review dispatch
 # The dispatcher's readiness test is "every check on the live head concluded
 # successfully", so the event that can make it true is another check workflow
 # finishing. `check_suite` does not fire for suites GitHub Actions created;
-# `workflow_run` does. THE SWEEP STAYS as the backstop, and a fault that reds
+# `workflow_run` does. THE SWEEP STAYS as the backstop (it alone reacts to a thread resolved with no push), and a fault that reds
 # this run reds the next sweep too, which ci-failure-notify.yaml watches.
 #
 # SECURITY — `workflow_run` runs the DEFAULT branch's copy of this file with the

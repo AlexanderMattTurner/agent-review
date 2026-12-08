@@ -18,7 +18,9 @@
 # and its owed-review re-check turn a duplicate dispatch into a queued job.
 #
 # BOUNDING a read that keeps failing attributes runs by the caller's `run-name:`,
-# which must END with `PR <number>` (RUN_NAME_MATCH overrides the suffix). Hitting
+# which must END with `PR <number>` (RUN_NAME_MATCH overrides the suffix). The suffix is
+# matched exactly, so PR 1 never claims PR 12's runs. A run-name without it gets no bound,
+# so a failing read is re-dispatched each sweep. Hitting
 # the bound POSTS a stamped notice that ENDS the accumulated read, then re-posts
 # the gate verdict.
 #
@@ -126,8 +128,8 @@ failed="$(retry_stdout gh api --paginate \
         | .id" | wc -l | tr -d '[:space:]')"
 if [[ "$failed" -ge "$MAX_FAILED_DELTA_RUNS" ]]; then
   # Giving up must stamp something, or the gate waits forever. The stamp keeps the
-  # OLD covered head and marks the read ABANDONED. Coverage is re-read first, so a
-  # read that landed meanwhile is not abandoned.
+  # OLD covered head and marks the read ABANDONED. Coverage is re-read first. That
+  # narrows the race with a read that landed meanwhile; it does not close it.
   fresh="$(reviewer_reviews_ndjson "$owner" "$name" "$PR")"
   [[ "$(coverage_of_reviews <<<"$fresh" | jq -r '.head // ""')" == "$covered" ]] ||
     skip "a review landed while this was deciding, so the read it was about to abandon is done"

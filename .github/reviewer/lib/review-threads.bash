@@ -18,6 +18,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/review-markers.bash"
 
 # `$endCursor` and `pageInfo` let `gh api graphql --paginate` walk. Drop either and it returns page one forever, so an under-read greens a merge gate that should be red.
 # The node selection is the UNION of what the consumers project. `comments` is the one field whose per-page cost grows with its size, so it is a variable: a caller keying on who OPENED each thread takes the root comment alone.
+# `resolvedBy` keeps the reviewer from settling its own hold. `comments.totalCount` tells an answered hold from a silent resolve. The root comment's `pullRequestReview.submittedAt` ties a thread to its review.
 REVIEW_THREADS_QUERY=$(
   cat <<'GRAPHQL'
 query($owner: String!, $name: String!, $pr: Int!, $comments: Int!, $endCursor: String) {
@@ -119,7 +120,7 @@ unresolved_gating_findings() {
 # raise_shortfall_hold <prose-file> — the thread whoever drives the PR answers and resolves to
 # accept a read that fell short. The gate holds on the summary review's shortfall marker, not
 # on this thread, so a failed raise leaves the merge held. It anchors to the first changed file
-# with subject_type=file only to get a RESOLVABLE thread.
+# with subject_type=file only to get a RESOLVABLE thread, so the thread carries no severity.
 raise_shortfall_hold() {
   local prose="$1" anchor_path body
   : "${HEAD_SHA:?HEAD_SHA required to anchor the hold thread}"

@@ -12,7 +12,9 @@
 # repository's secrets while a fork's pull request is what triggered them. Three
 # rules keep that safe, and every job below holds all three:
 #   1. The checkout is the caller's DEFAULT BRANCH, from the event payload GitHub
-#      writes — never the untrusted PR head, and never the author-chosen base.
+#      writes — never the untrusted PR head, and never the author-chosen base. Nothing
+#      requires a PR to target the default branch, so a `base.ref` checkout would run
+#      branch A's rewritten machinery while PR B's own diff stays clean.
 #   2. The PR's changes are read only as DATA in `prepare` (never checked out,
 #      and no diff driver runs), and they pass the agent-sanitizer before the
 #      agent sees them. The agent has no shell and no network tool.
@@ -244,7 +246,8 @@ jobs:
     name: Fetch and sanitize the PR for review
     needs: decide
     if: needs.decide.outputs.run == 'true'
-    # Concurrency on this JOB, keyed by PR number, so it strands no check.
+    # Concurrency on this JOB, not the workflow, keyed by PR number: a dropped event's skipped
+    # job may or may not displace a queued run, and a gate that strands silently tolerates neither.
     # cancel-in-progress is false so a started run always reaches its read.
     concurrency:
       group: claude-pr-review-${{ needs.decide.outputs.pr }}
@@ -381,6 +384,8 @@ jobs:
       max-parallel: 6
       matrix:
         leg: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    # Clears one whole read's measured tail plus the action's own install, the redacting log
+    # upload, and a retry on a fresh credential.
     timeout-minutes: 40
     permissions:
       contents: read # check out the caller's trusted default branch; nothing may be posted
@@ -600,6 +605,8 @@ jobs:
       needs.prepare.outputs.prepared == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # cancel-in-progress is false: a started post runs to completion, so the review it writes
+    # is never thrown away mid-write.
     concurrency:
       group: claude-pr-review-post-${{ needs.decide.outputs.pr }}
       cancel-in-progress: false
@@ -705,7 +712,8 @@ jobs:
         name: Re-evaluate the caller's merge gate on the LIVE head
         # The review posted with the workflow GITHUB_TOKEN fires no workflow, so this
         # is the only step that posts a verdict. The head is read LIVE: a push that
-        # landed during the read yields to this run. The event's sha is the fallback.
+        # landed during the read yields to this run. The event's sha is the fallback. A verdict on the event's sha alone would leave the live head
+        # with none that any event can clear.
         if: always() && inputs.post-review-command != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

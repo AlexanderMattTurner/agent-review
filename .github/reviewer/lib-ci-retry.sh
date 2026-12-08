@@ -18,7 +18,7 @@
 _LIB_CI_RETRY_SOURCED=1
 
 # retry: run "$@", re-running on nonzero exit with exponential backoff up to RETRY_MAX
-# attempts; returns 0, or 1 after the cap. Stdout streams, so never capture plain retry:
+# attempts; returns 0, or 1 after the cap. A code outside RETRY_EXIT_CODES returns unchanged. Stdout streams, so never capture plain retry:
 # a failing attempt may print to stdout (gh api's error body). Use retry_stdout.
 retry() {
   _ci_retry_loop stream "$@"

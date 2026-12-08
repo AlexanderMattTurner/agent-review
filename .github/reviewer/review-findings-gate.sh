@@ -16,8 +16,8 @@
 #
 # Clause (a) is PR-SCOPED, not head-scoped: the reviewer does not read every
 # push, so a head-scoped clause would hold a reviewed pull request forever.
-# Clause (c) says so OUT LOUD from the coverage stamp, while an accumulated read
-# is still owed; it is OFF when no delta budget is configured. A DISMISSED review
+# Clause (c) says OUT LOUD when the head is past the commit the last read covered, from the
+# coverage stamp, while an accumulated read is still owed; it is OFF when no delta budget is configured. A DISMISSED review
 # counts as a read: a hold sweeper dismisses CHANGES_REQUESTED to clear a hold,
 # and a dismissal moves no thread. The SKIP SET (lib/review-skip-set.bash) is
 # clause (a)'s complement; clause (b) still runs for it. Clause (d) derives from
@@ -65,7 +65,8 @@ GATE_CONTEXT="${GATE_CONTEXT:-$(jq -er '.gate_context' "$SEVERITY_CONFIG")}"
 : "${GATE_CONTEXT:?no gate_context in $SEVERITY_CONFIG and none passed}"
 
 # The reviewer posts as github-actions[bot]; a consumer whose reviewer runs under
-# a GitHub App or a PAT passes REVIEWER_LOGIN. ONE login, not a set: no other bot
+# a GitHub App or a PAT passes REVIEWER_LOGIN; leave it unset there and this gate reads zero
+# reviews and holds every pull request. ONE login, not a set: no other bot
 # stamps this reviewer's severity markers.
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN:-github-actions}"
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN_BARE%'[bot]'}"
@@ -106,7 +107,8 @@ owner="${GH_REPO%%/*}"
 name="${GH_REPO##*/}"
 
 # Clause (c): rewrite a green verdict when the LIVE head is past what any review
-# covered. A head this cannot read leaves the verdict alone: a can't-verify must
+# covered. It reads the LIVE head, not REPORT_SHA: the merge-queue leg does not set it, and a
+# sweep may have read it a minute ago. A head this cannot read leaves the verdict alone: a can't-verify must
 # not invent a hold, and the reviewed-at fact is already true.
 uncovered_verdict() {
   resolve_delta_review_budget

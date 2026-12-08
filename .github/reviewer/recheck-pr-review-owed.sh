@@ -3,7 +3,8 @@
 # Re-ask, from inside the prepare job's per-PR concurrency group, whether this PR
 # still owes the read decide asked for; emits skip=true/false to GITHUB_OUTPUT.
 # READ_KIND picks the budget: `first` (max-reviews-per-pr) or `delta`
-# (max-delta-reviews-per-pr). An earlier run with a live read or post job on this
+# (max-delta-reviews-per-pr). The concurrency group serializes prepare JOBS only: read and post
+# run after prepare releases it, so a submitted-reviews read alone still races them. An earlier run with a live read or post job on this
 # PR also counts as a read being spent. Fails toward REVIEWING: an exhausted query
 # emits skip=false.
 #
@@ -68,7 +69,8 @@ if [[ "$count" -ge "$BUDGET" ]]; then
 fi
 
 # Older runs of this workflow whose read and post jobs may still be generating a
-# review. "Not completed" includes `queued`. A dispatched delta read has no
+# review. Only runs OLDER than this one count: a newer run is waiting on this one. "Not
+# completed" includes `queued`. A dispatched delta read has no
 # `pull_requests` entry, so that arm attributes runs by the caller's `run-name`.
 runs_rc=0
 if [[ "$READ_KIND" == "delta" ]]; then

@@ -3,7 +3,8 @@
 # Sourced, never executed.
 #
 # PROBLEM CLASS — a required check goes green having scanned nothing. grep exits
-# 1 for "no match" but 2 for a failure of its own, and `|| true` collapses both.
+# 1 for "no match" but 2 for a failure of its own. `if grep -q …`, `grep -q … || true` and
+# `grep -q … && echo true || echo false` all collapse exit 2 into "no".
 #
 # Both helpers fail OPEN on every status except a clean 1: a wasted run is safe, a
 # silently skipped gate is not. They do not abort, because one decide job computes

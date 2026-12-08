@@ -33,7 +33,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       # The only rung the sweep gets, and no PAT: GitHub bars the Actions token from
-      # approving, so the sweep clears a hold by dismissing it.
+      # approving, so the sweep clears a hold by dismissing it, rather than mint an approval on a PR no push-time review just examined.
       GH_TOKEN_ACTIONS: ${{ secrets.GITHUB_TOKEN }}
       # The gate links its status back to the run that posted it.
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

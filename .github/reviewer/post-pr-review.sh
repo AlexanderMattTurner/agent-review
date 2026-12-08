@@ -77,7 +77,8 @@ export DEGRADED_REVIEW_MARKER
 
 # Whether this PR already carries a completed degraded review, keyed on marker AND authorship,
 # so a comment quoting the marker cannot skip a real post. A failed read answers "not posted",
-# which records the read again rather than losing it.
+# which records the read again rather than losing it. A run that crashed between the comments and
+# the summary leaves no marker, so its comments duplicate.
 degraded_review_already_posted() {
   local reviews
   reviews="$(retry_stdout gh api --paginate "repos/${GH_REPO}/pulls/${PR}/reviews" \
@@ -189,6 +190,7 @@ post_review_comment_by_comment() {
     salvage_links=""
   rm -rf "$salvage_dir"
 
+  # Re-deciding severities here would be a second copy of the gate's predicate.
   # One line for report-reviewer-shortfall.sh. ANY lost finding is reported, whatever its severity.
   if ((failed > 0)); then
     local where="the run log"

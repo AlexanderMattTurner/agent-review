@@ -2,7 +2,7 @@ name: Claude reviewers
 
 # The two automated PR reviewers: the first-pass reviewer and the Sonnet
 # merge-delta reviewer. Each job carries its own `permissions:`, base-only
-# checkout and `if:` guard, and declares its own concurrency group.
+# checkout and `if:` guard, and declares its own concurrency group (never workflow-level, so the jobs never cancel one another).
 #
 # The merge-conflict auto-resolver stays in auto-resolve-conflicts.yaml: its head
 # checkout beside pull_request_target would trip CodeQL's file-scoped
@@ -17,7 +17,8 @@ on: # zizmor: ignore[dangerous-triggers] — reviewer jobs are base-only checkou
   # file from the base branch, so a change takes effect only once merged.
   pull_request_target: # not-required-check
     types: [opened, ready_for_review, synchronize, labeled]
-  # The accumulated read, dispatched by claude-reviewer-hold-clear.yaml's sweep.
+  # The accumulated read, dispatched by claude-reviewer-hold-clear.yaml's sweep and by
+  # claude-delta-review-dispatch.yaml. GITHUB_TOKEN may start a dispatch, which is why this is the trigger.
   workflow_dispatch:
     inputs:
       pr:
@@ -82,12 +83,14 @@ jobs:
     with:
       reviewer-repository: AlexanderMattTurner/agent-review
       # This call is local: `github.sha` names the base-branch commit this file runs
-      # from. The called workflow's `github.job_workflow_sha` fallback is empty.
+      # from. The called workflow's `github.job_workflow_sha` fallback is empty, so without this input it refuses to clone.
       reviewer-ref: ${{ github.sha }}
-      # Empty on every pull_request_target event; set only by the sweep's dispatch.
+      # Empty on every pull_request_target event; set only by the dispatch of the sweep or of
+      # claude-delta-review-dispatch.yaml.
       pr-number: ${{ inputs.pr || '' }}
       # Must equal `max_delta_reviews_per_pr` in config/review-severities.json, which
-      # the gate reads.
+      # the gate reads: a reviewer budget above the gate's lets a head merge while its read is still
+      # in flight.
       max-delta-reviews-per-pr: 0
       # Re-post the `Automated review posted` verdict once the review exists: a review
       # posted with the workflow GITHUB_TOKEN starts no workflow run. `${REVIEWER_DIR}`
