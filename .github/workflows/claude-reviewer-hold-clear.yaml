@@ -1,28 +1,14 @@
 name: Claude reviewer-hold sweeper
 
 # Periodically re-derive both pieces of automated-reviewer state on every open PR:
-# the APPROVE that supersedes a stale CHANGES_REQUESTED once all of the reviewer's
-# threads are resolved, and the `Automated review posted` merge gate, which stays
-# RED while one of those threads is unresolved. This is the safety net for the
-# resolve-WITHOUT-a-push case:
-# GitHub has no workflow trigger that fires when a review thread is resolved
-# (`pull_request_review_thread` is a webhook event but NOT a valid workflow `on:`
-# event — GitHub rejects it at compile time), so a thread resolved manually with no
-# follow-up push emits nothing for the push-time approve step in
-# claude-review.yaml to react to, and no event for review-gate.yaml to re-post its
-# verdict on. A cron sweep re-runs both state-based evaluations for all open PRs, so
-# no resolution path can strand the hold or leave a handled PR red. Each is
-# idempotent — approve-if-reviewer-hold-clear.sh and review-findings-gate.sh both read the
-# current thread and review state — so a sweep never double-approves, and never
-# publishes a verdict the live state does not support.
+# the hold that clears once all of the reviewer's threads are resolved, and the
+# `Automated review posted` merge gate. GitHub has no workflow trigger for a
+# resolved review thread, so this cron sweep is the safety net for a resolve
+# with no push. Both scripts read live state, so a sweep is idempotent.
 #
-# SECURITY — schedule + workflow_dispatch run from the DEFAULT branch (trusted repo
-# content) with the base repo's GITHUB_TOKEN; the job checks out ONLY the trusted
-# approval and gate scripts and executes no PR code — it reads thread/review state via
-# the API and can only post an approval or a commit status. Least privilege:
-# contents:read (checkout the scripts) + pull-requests:write (post the approval) +
-# statuses:write (post the gate verdict), nothing else, so even an unexpected PR can
-# only be approved or have its verdict refreshed, never pushed to or merged.
+# SECURITY — schedule + workflow_dispatch run from the DEFAULT branch. The job
+# checks out ONLY the trusted scripts and executes no PR code. Least privilege:
+# contents:read + pull-requests:write + statuses:write, nothing else.
 
 on:
   schedule:
@@ -46,29 +32,21 @@ jobs:
       # The sweep's own PR listing runs on the Actions token.
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      # The only rung the sweep gets. approve-if-reviewer-hold-clear.sh picks its
-      # credential from this ladder, and the sweep deliberately carries no PAT:
-      # GitHub bars the Actions token from approving, so the sweep clears a hold
-      # by dismissing it rather than by minting an approval on a PR no push-time
-      # review just examined.
+      # The only rung the sweep gets, and no PAT: GitHub bars the Actions token from
+      # approving, so the sweep clears a hold by dismissing it, rather than mint an approval on a PR no push-time review just examined.
       GH_TOKEN_ACTIONS: ${{ secrets.GITHUB_TOKEN }}
-      # The gate links its status back to the run that posted it, so a
-      # sweep's re-post keeps the Details link review-gate.yaml's post carries.
+      # The gate links its status back to the run that posted it.
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      # Naming the reviewer workflow is what turns the accumulated read on. Its
-      # budget is `max_delta_reviews_per_pr` in the severity config, separate
-      # from the first read's, so this sweep can cost a PR at most that many
-      # extra model reads across its whole life.
+      # Naming the reviewer workflow turns the accumulated read on, bounded by
+      # `max_delta_reviews_per_pr` in the severity config.
       REVIEW_WORKFLOW: claude-review.yaml
     steps:
       - name: Checkout the trusted approval and gate scripts (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The sweep runs review-findings-gate.sh too, which sources the
-          # reviewer's thread, review and skip-set libraries and reads the
-          # severity SSOT; none of them lives under .github/scripts, so each is
-          # named here.
+          # review-findings-gate.sh's libraries and the severity SSOT live outside
+          # .github/scripts, so each is named here.
           sparse-checkout: |
             .github/scripts
             .github/reviewer/review-findings-gate.sh

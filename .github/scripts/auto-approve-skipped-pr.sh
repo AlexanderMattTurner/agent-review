@@ -4,25 +4,18 @@
 # this class: a title is author-written, so a title in the skip set would be an
 # approval a pull request writes for itself.
 #
-# A review-required ruleset needs an approving review, and the `Automated review
-# posted` gate needs a review by the reviewer with a body. A skipped PR gets
-# neither, so it strands on both. This review supplies both at once, because it
-# posts with GITHUB_TOKEN and so carries the reviewer identity the gate
-# counts. The caller (claude-review.yaml's `auto_approve_skipped` job `if:`) has
-# already decided this PR is in the skip set, and that job re-runs
-# review-findings-gate.sh afterwards to post the cleared verdict on the head.
-#
-# The post goes through the shared retry-as-COMMENT helper
-# (lib-post-review-with-retry.sh), because an APPROVE can 422 here the same way
-# it does in the reviewer's post-pr-review.sh.
+# A skipped PR otherwise strands on both a review-required ruleset and the
+# `Automated review posted` gate. This review, posted with GITHUB_TOKEN under the
+# reviewer identity, satisfies both. The caller's job `if:` already decided the PR is
+# in the skip set, and that job re-runs review-findings-gate.sh afterwards. An APPROVE
+# can 422 here, so the post goes through the retry-as-COMMENT helper.
 #
 # Requires: gh authenticated (GH_TOKEN), GH_REPO, PR.
 set -euo pipefail
 
 # shellcheck source=.github/scripts/lib-post-review-with-retry.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-post-review-with-retry.sh"
-# AUTO_APPROVAL_MARKER, so the string this review is recognized by has one
-# definition shared with the read that recognizes it.
+# AUTO_APPROVAL_MARKER has one definition shared with the read that recognizes it.
 # shellcheck source=.github/reviewer/lib/pr-reviews.bash
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../reviewer/lib" && pwd)/pr-reviews.bash"
 

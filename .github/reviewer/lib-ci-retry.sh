@@ -10,21 +10,16 @@
 #   RETRY_MAX         attempts before giving up (default 5)
 #   RETRY_BASE_DELAY  first backoff in seconds; doubles each attempt (default 2)
 #   RETRY_EXIT_CODES  space-separated exit codes that are retryable; empty (the default)
-#                     retries every nonzero exit. prepare-pr-review-input.sh sets it to 1,
-#                     so its "diff too large" code 3 is reported once rather than re-run.
+#                     retries every nonzero exit.
 # It does NOT set shell options — the caller owns `set -e`/pipefail.
 
-# Guard against double-source (a script that sources this AND a lib that also does).
-# This file is only ever sourced, so a top-level `return` is well-defined.
+# Guard against double-source; this file is only ever sourced.
 [[ -n "${_LIB_CI_RETRY_SOURCED:-}" ]] && return 0
 _LIB_CI_RETRY_SOURCED=1
 
 # retry: run "$@", re-running on nonzero exit with exponential backoff up to RETRY_MAX
-# attempts; returns the command's success or 1 after the cap is exhausted. Attempts'
-# stdout streams through unbuffered — never wrap plain retry in a command substitution:
-# a failing attempt may still print to stdout (gh api emits the HTTP error body there),
-# and the substitution would concatenate that garbage with the eventual success.
-# Capture with retry_stdout instead; the no-captured-plain-retry hook enforces this.
+# attempts; returns 0, or 1 after the cap. A code outside RETRY_EXIT_CODES returns unchanged. Stdout streams, so never capture plain retry:
+# a failing attempt may print to stdout (gh api's error body). Use retry_stdout.
 retry() {
   _ci_retry_loop stream "$@"
 }
@@ -49,10 +44,8 @@ _ci_retry_loop() {
     if ((rc == 0)); then
       break
     fi
-    # A code the caller declared non-transient is the command's ANSWER: report
-    # it unchanged and immediately, so a verdict is never re-run as a blip nor
-    # flattened into the exhaustion code below. Both sides of the list are
-    # padded, so "1" does not match the "1" inside "14".
+    # A code the caller declared non-transient is the command's ANSWER: report it
+    # unchanged and immediately. Padding keeps "1" from matching inside "14".
     if [[ -n "${RETRY_EXIT_CODES:-}" && " ${RETRY_EXIT_CODES} " != *" $rc "* ]]; then
       return "$rc"
     fi
@@ -65,11 +58,7 @@ _ci_retry_loop() {
     attempt+=1
     delay=$((delay * 2))
   done
-  # An empty capture emits NOTHING (not a bare newline): a line-oriented consumer
-  # must see zero rows for zero results, exactly as the unwrapped command
-  # substitution behaves — a lone empty line reads as one bogus row.
-  # The left side is a test, so the printf is this line's then-branch; every
-  # failure already returned 1 from the loop above.
+  # An empty capture emits NOTHING, not a bare newline that reads as one bogus row.
   # echo-fallback-ok: the printf is a then-branch, not a failure fallback
   [[ "$mode" != capture || -z "$out" ]] || printf '%s\n' "$out"
 }

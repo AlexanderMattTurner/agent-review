@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body that no test runs: it reads the runner's context
-#   — GITHUB_*, a job-scoped GH_TOKEN, an actions/ working directory — or provisions the
-#   runner itself, so it has no entry point off a runner.
-# Stage an agent run's logs for upload, REDACTED — the body of the
-# upload-agent-logs composite, extracted so shellcheck/shfmt see it.
-#
-# The contract this file exists to hold: the staging directory ends up holding
-# either fully-masked logs or a placeholder saying why it does not.
+# kcov-exclude: reads the runner's context, so it has no entry point off a runner.
+# Stage an agent run's logs for upload, REDACTED: the staging directory ends up
+# holding either fully-masked logs or a placeholder saying why it does not.
 #
 # The two ways this ends in no logs are NOT interchangeable:
 #   * the engine is not installed at all — a WIRING bug in the calling job, so it
@@ -34,11 +29,10 @@ if [[ -z "${LOGS_PATH:-}" ]]; then
   exit 0
 fi
 
-# The interpreter is resolved by PATH-INDEPENDENT path, because PATH does not survive the
-# step that produces these logs: claude-code-action appends /usr/bin and /bin to
-# $GITHUB_PATH, which PREPENDS, so every later step sees the system python3 ahead of the
-# .venv/bin setup-base-env put there, and it has no agent-sanitizer. An explicit PYTHON
-# outranks both: a caller whose WORKSPACE venv is untrusted points it at a trusted one.
+# The interpreter is resolved by PATH-INDEPENDENT path: claude-code-action APPENDS
+# /usr/bin to $GITHUB_PATH, which puts it first on PATH, so later steps see a python3 with no
+# agent-sanitizer. An explicit PYTHON outranks both: a caller whose workspace venv is
+# untrusted points it at a trusted one.
 if [[ -z "${PYTHON:-}" ]]; then
   PYTHON="${REPO_ROOT:?REPO_ROOT is required}/.venv/bin/python3"
   if [[ ! -x ${PYTHON} ]]; then
@@ -49,10 +43,8 @@ if [[ -z "${PYTHON:-}" ]]; then
   fi
 fi
 
-# Probed BEFORE the redactor runs, because this refusal is what stops an unsynced
-# venv (or an interpreter without agent-sanitizer) from reading downstream as a
-# clean run with no logs to show. The redactor's own non-zero exit cannot carry the
-# distinction: it is the same exit code whether the engine was missing or refused.
+# Probed BEFORE the redactor runs, because the redactor exits the same way whether
+# the engine was missing or refused. This refusal stops a missing engine reading as clean.
 if ! "$PYTHON" -c 'import agent_sanitizer.secrets'; then
   printf '::error title=Agent log redaction engine missing::%s\n' \
     "${PYTHON} cannot import agent_sanitizer.secrets, so this run's agent logs were NOT masked and NOT published. This is a wiring bug in the calling job, not a redaction refusal: give the job the engine (a synced venv, or PYTHON pointing at one) before it publishes logs."
@@ -64,9 +56,7 @@ if ! "$PYTHON" "$REDACTOR" --in "$LOGS_PATH" --out "$LOGS_OUT" --mode auto \
   --repo-root "${REPO_ROOT:?REPO_ROOT is required}"; then
   printf '::error title=Agent logs withheld (redaction refused)::%s\n' \
     "The redaction engine is installed but refused this run's logs, so they were NOT published. Read them from the job's step log."
-  # The redactor writes nothing on failure, so the directory it was told to fill
-  # is either absent or holds a previous attempt's files — replace it wholesale
-  # rather than leaving stale bytes to be uploaded as this run's evidence.
+  # Replace the directory wholesale, so a previous attempt's files are not uploaded.
   rm -rf "$LOGS_OUT"
   mkdir -p "$LOGS_OUT" # bare-mkdir-ok: a scratch dir under the job's own $RUNNER_TEMP on a Linux CI runner, just removed by this script
   printf '%s\n' "Logs withheld: the redaction engine refused this run's agent logs, so they were NOT published. Read them from the job's step log instead. Raw agent logs are never published unmasked." \

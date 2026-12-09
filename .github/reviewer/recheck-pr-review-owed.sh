@@ -1,26 +1,16 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body with a behavioral suite: the suite runs the real
-#   script as `bash <script>` against stubbed CLIs on PATH, so the branches are asserted but
-#   no run is ever traced.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Re-ask, from inside the prepare job's per-PR concurrency group, whether this PR
 # still owes the read decide asked for; emits skip=true/false to GITHUB_OUTPUT.
-# READ_KIND picks which budget answers: `first` counts whole-diff reads against
-# `max-reviews-per-pr`, `delta` counts accumulated reads against
-# `max-delta-reviews-per-pr`. The two never share a budget, so a delta read that
-# lost this race cannot cancel the first read a PR is still owed.
-# The group serializes prepare JOBS only, and the read and post jobs run after
-# prepare releases it — so a submitted-reviews read alone still races them, and
-# an earlier run of this workflow with a live read or post job on this PR also
-# counts as a read being spent — that job, not
-# the umbrella run around it. Fails toward REVIEWING: an exhausted query emits
-# skip=false — losing a read the PR still owes is worse than one duplicate.
+# READ_KIND picks the budget: `first` (max-reviews-per-pr) or `delta`
+# (max-delta-reviews-per-pr). The concurrency group serializes prepare JOBS only: read and post
+# run after prepare releases it, so a submitted-reviews read alone still races them. An earlier run with a live read or post job on this
+# PR also counts as a read being spent. Fails toward REVIEWING: an exhausted query
+# emits skip=false.
 #
-# CALLER CONTRACT — review.yaml runs this ONLY on decide's budget arm, which is
-# the sole arm that emits recheck=true. This script judges the BUDGET alone, so
-# it answers skip=true whenever the spent reads already fill it; at
-# `max-reviews-per-pr: 0` that is every PR. Widening the step's `if:` to the
-# `[opus-review]` keyword or the review label would therefore cancel exactly the
-# two reads that are meant to fire whatever the count says.
+# CALLER CONTRACT — review.yaml runs this ONLY on decide's budget arm. This script
+# judges the BUDGET alone, so on the `[opus-review]` or label arm it would cancel
+# the very reads meant to fire whatever the count says.
 #
 # Env: GH_TOKEN, REPO, PR, GITHUB_RUN_ID, GITHUB_WORKFLOW_REF,
 #      MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; READS_MARKED_FROM and
@@ -33,18 +23,14 @@ source "$_SCRIPT_DIR/lib/pr-reviews.bash"
 REPO="${REPO:?REPO (owner/name) required}"
 PR="${PR:?PR (number) required}"
 RUN_ID="${GITHUB_RUN_ID:?GITHUB_RUN_ID required}"
-# owner/repo/.github/workflows/<file>@ref -> <file>, scoping the runs query to
-# this workflow alone.
+# owner/repo/.github/workflows/<file>@ref -> <file>
 WORKFLOW_FILE="${GITHUB_WORKFLOW_REF:?GITHUB_WORKFLOW_REF required}"
 WORKFLOW_FILE="${WORKFLOW_FILE%%@*}"
 WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
 # GraphQL omits the REST `[bot]` suffix; the shared read's jq reads this from env.
 export REVIEWER_LOGIN_BARE="github-actions"
-# The same budget decide-pr-review-trigger.sh reads, through the same helper, so
-# the two cannot disagree about whether this PR still owes a read.
 require_review_budget
 require_delta_review_budget
-# The cutover date the count is read against; empty means the stamp alone decides.
 require_reads_marked_from
 READ_KIND="${READ_KIND:-first}"
 if [[ "$READ_KIND" == "delta" ]]; then
@@ -71,8 +57,6 @@ if [[ "$READ_KIND" == "delta" ]]; then
   [[ "$reviews_rc" -ne 0 ]] || count="$(delta_reviews_count <<<"$spent")" || reviews_rc=$?
 else
   spent="$(real_reviewer_reviews "${REPO%%/*}" "${REPO##*/}" "$PR" 2>/dev/null)" || reviews_rc=$?
-  # Folded into the same status capture, for the reason decide's own read gives: a
-  # jq failure leaves the count as unknown as a failed walk does.
   [[ "$reviews_rc" -ne 0 ]] || count="$(jq -rs 'length' <<<"$spent")" || reviews_rc=$?
 fi
 if [[ "$reviews_rc" -ne 0 ]]; then
@@ -84,19 +68,10 @@ if [[ "$count" -ge "$BUDGET" ]]; then
   exit 0
 fi
 
-# The earlier run's prepare job released the group while its read and post
-# jobs are still generating the review, so no submitted review
-# exists yet. Those jobs are what this run must yield to. A run whose
-# pull_requests list is empty (a fork PR, or a PR that has since closed) never
-# matches, which fails toward reviewing.
-#
-# Candidates are filtered client-side on "not completed" rather than with the
-# API's status=in_progress: a run whose read job still waits for a runner reports
-# `queued`. Only runs OLDER than this one count — a newer run is waiting on us.
-#
-# A dispatched accumulated read carries no `pull_requests` entry at all — the run
-# has no pull request payload — so that arm attributes runs by the caller's
-# `run-name`, the same handle dispatch-delta-review.sh bounds its retries with.
+# Older runs of this workflow whose read and post jobs may still be generating a
+# review. Only runs OLDER than this one count: a newer run is waiting on this one. "Not
+# completed" includes `queued`. A dispatched delta read has no
+# `pull_requests` entry, so that arm attributes runs by the caller's `run-name`.
 runs_rc=0
 if [[ "$READ_KIND" == "delta" ]]; then
   runs_event="workflow_dispatch"
@@ -123,15 +98,9 @@ if [[ "$runs_rc" -ne 0 ]]; then
 fi
 
 # A run is the read in flight while any of its read legs is live, or while its
-# post job is live AFTER a leg delivered. Most of what keeps a run in flight is
-# not a review anybody waits on — an older run still in `decide`, or a post whose
-# read failed — and counting one would emit skip=true and leave this head with no
-# whole-diff read at all, the permanently-unreviewed latch this script exists to
-# prevent.
-# INVARIANT: matched with contains/endswith, never a prefix. A reusable workflow's
-# jobs are named "<caller job> / <job name>" in the runs API, and each read leg
-# adds its matrix value after the name, so an anchored match finds no live read,
-# this run reviews anyway, and the PR buys a second paid read.
+# post job is live AFTER a leg delivered; anything else counted would latch the
+# head unreviewed. INVARIANT: matched with contains/endswith, never a prefix: the
+# runs API names jobs "<caller job> / <job name>" plus a matrix value.
 _review_live() {
   local jobs_rc=0 live
   live="$(
@@ -143,8 +112,7 @@ _review_live() {
                   and ($jobs | any((.name | endswith("Post the PR review")) and .status != "completed")))
             then 1 else 0 end'
   )" || jobs_rc=$?
-  # A jobs list we could not read is not evidence of a review in flight, so it
-  # falls through to reviewing — the direction every other failure here takes.
+  # An unreadable jobs list falls through to reviewing.
   [[ "$jobs_rc" -eq 0 ]] && [[ "$live" -gt 0 ]]
 }
 
@@ -154,9 +122,7 @@ while IFS= read -r run; do
   if _review_live "$run"; then inflight=$((inflight + 1)); fi
 done <<<"$candidates"
 
-# A read in flight only cancels this one once it fills the budget. Counting it as
-# a stop whatever the budget says would drop this event at a budget of 3 with one
-# read spent and one generating, leaving the third owed and no event to buy it.
+# A read in flight only cancels this one once it fills the budget.
 if [[ $((count + inflight)) -ge "$BUDGET" ]]; then
   emit true "an earlier run of this workflow is still reviewing $REPO#$PR ($inflight with a live read or post job) — those fill the $BUDGET $KIND read(s) this PR may spend"
 else
