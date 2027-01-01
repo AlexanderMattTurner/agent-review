@@ -299,7 +299,7 @@ jobs:
 
       - name: Set up Node and the input sanitizer
         if: steps.recheck.outputs.skip != 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -405,7 +405,7 @@ jobs:
 
       - *clone-reviewer
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -470,7 +470,7 @@ jobs:
         # before a later rung can run.
         continue-on-error: true
         timeout-minutes: ${{ fromJSON(env.LADDER_TIMEOUT_MINUTES) }}
-        uses: anthropics/claude-code-action@eb56b6666facdbd501035f4a0269d8caee2e7a8b # v1.0.289
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: >-
             ${{ env.LADDER_KIND == 'oauth' && (
@@ -627,7 +627,7 @@ jobs:
 
       - *run-setup
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.prepare.outputs.prepared == 'true'
         with:
           node-version: "22"
