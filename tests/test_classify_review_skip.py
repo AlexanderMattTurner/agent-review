@@ -87,6 +87,15 @@ def test_an_all_bot_pr_is_skipped(tmp_path: Path) -> None:
     assert skip == "true"
 
 
+def test_a_commit_list_at_githubs_limit_forces_a_real_read(tmp_path: Path) -> None:
+    """GitHub lists at most 250 commits, so a human commit past that is invisible."""
+    skip, _ = _run(tmp_path, commits=[commit()] * 249)
+    assert skip == "true"
+    skip, decision = _run(tmp_path, commits=[commit()] * 250)
+    assert skip == "false"
+    assert "250-commit" in decision, decision
+
+
 def test_a_human_commit_on_a_bot_branch_forces_a_real_read(tmp_path: Path) -> None:
     """`user.type` names the account that OPENED the PR and never changes, while
     any collaborator can push to a same-repo bot branch. Reading the opener alone

@@ -43,6 +43,10 @@ verdicts="$(gh api --paginate "repos/$GH_REPO/pulls/$PR/commits" \
 [[ -n "$verdicts" ]] ||
   emit false "$GH_REPO#$PR reported no commits — reviewing rather than approving unread"
 
+# GitHub lists at most 250 commits of a pull request, so later ones would go unread.
+[[ "$(wc -l <<<"$verdicts")" -lt 250 ]] ||
+  emit false "$GH_REPO#$PR reaches GitHub's 250-commit list limit — reviewing rather than approving unread"
+
 while IFS= read -r verdict; do
   [[ "$verdict" == "ok" ]] ||
     emit false "a commit on $GH_REPO#$PR is $verdict — this PR needs a real read"
