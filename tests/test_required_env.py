@@ -1,7 +1,6 @@
-"""Smoke tests: every new GitHub-glue script must exit non-zero (with a clear
-message) when a required env var is unset. This catches the regression where
-a workflow change silently drops an env var, leaving the script to misbehave
-on an empty value."""
+"""Every GitHub-glue script must exit non-zero, with a clear message, when a
+required env var is unset, so a workflow that drops one cannot run on an empty
+value."""
 
 import subprocess
 import sys
@@ -17,26 +16,16 @@ REVIEWER = REPO_ROOT / ".github" / "reviewer"
 
 # (script, required env vars, vars to scrub from inherited environment)
 CASES = [
-    # check-token-scope.sh requires TOKEN and the name of the secret it came from
     ("check-token-scope.sh", ["TOKEN", "TOKEN_SECRET_NAME"]),
-    # check-existing-security-pr.sh requires GH_TOKEN and DEFAULT_BRANCH
     ("check-existing-security-pr.sh", ["GH_TOKEN", "DEFAULT_BRANCH"]),
-    # list-dependabot-prs.sh requires GH_TOKEN
     ("list-dependabot-prs.sh", ["GH_TOKEN"]),
-    # fetch-security-report.sh requires GH_TOKEN and REPO
     ("fetch-security-report.sh", ["GH_TOKEN", "REPO"]),
-    # template-sync.sh requires GITHUB_OUTPUT
     ("template-sync.sh", ["GITHUB_OUTPUT"]),
-    # template-sync-marker-gate.sh requires BASE_SHA and GITHUB_TOKEN
     ("template-sync-marker-gate.sh", ["BASE_SHA", "GITHUB_TOKEN"]),
-    # cancel-pr-runs.sh requires REPO, HEAD_REF, HEAD_SHA, CLOSED_AT, GH_TOKEN
     ("cancel-pr-runs.sh", ["REPO", "HEAD_REF", "HEAD_SHA", "CLOSED_AT", "GH_TOKEN"]),
-    # PR-review suite. The first-pass reviewer's own scripts moved to
-    # .github/reviewer/, where the reusable review.yaml runs them.
+    # PR-review suite; the first-pass reviewer's scripts are in REVIEWER_CASES.
     ("auto-approve-skipped-pr.sh", ["PR", "GH_REPO"]),
     ("classify-review-skip.sh", ["PR", "GH_REPO", "PAYLOAD_SKIP"]),
-    # The resolve credential is no longer an input: it is picked from the
-    # GH_TOKEN_* ladder, so PR_INPUT_DIR is the only var this script demands.
     ("approve-if-reviewer-hold-clear.sh", ["GH_REPO", "PR"]),
     ("sweep-reviewer-holds.sh", ["GH_REPO"]),
     (

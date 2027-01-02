@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 """Keep only the named files' sections of a unified diff.
 
-An accumulated-delta read covers the pushes after a commit an earlier review
-already read, so its diff.txt must hold those files alone. The path set comes
-from GitHub's own compare API, which is the authority on what those pushes
-touched; this only slices the diff the reviewer would otherwise have read, so a
-shard of it is still a slice of the sanitized bytes.
+An accumulated-delta read covers only the files pushed since an earlier review.
+GitHub's compare API supplies the path set.
 
-A path the diff does not contain is dropped silently: compare names files by
-their state at each end, and a file renamed since then appears under another
-name in this diff. The counts go to stderr so the caller can report them.
+A path the diff does not contain is dropped: a file renamed since then has another
+name in this diff. The counts go to stderr.
 """
 
 import argparse

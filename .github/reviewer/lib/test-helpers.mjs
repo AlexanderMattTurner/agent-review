@@ -1,10 +1,5 @@
-// Scratch-git-repo harness shared by the CI-script test suites.
-//
 // PROBLEM CLASS — a reviewer test suite that needs a throwaway directory or a
-// REAL git repository rather than a hand-written idea of what git prints. Each
-// such suite needs the same three steps (a throwaway repo, a commit, a read of
-// stdout), and a re-pasted copy drifts: the stale copy keeps passing against a
-// reading of git's output that git stopped producing.
+// REAL git repository rather than a hand-written idea of what git prints.
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,16 +12,14 @@ const scratchDirs = [];
  * Run git in `repo` and return its stdout.
  * @param {string} repo
  * @param {...string} args
- * @returns {string}
  */
 export function git(repo, ...args) {
   return execFileSync("git", args, { cwd: repo, encoding: "utf8" });
 }
 
 /**
- * A throwaway directory, registered for removal by removeScratchDirs.
- * @param {string} prefix directory-name prefix, so a leaked dir names its suite
- * @returns {string}
+ * A throwaway directory, removed by removeScratchDirs.
+ * @param {string} prefix names the suite in a leaked directory
  */
 export function scratchDir(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -35,10 +28,8 @@ export function scratchDir(prefix) {
 }
 
 /**
- * A throwaway git repo. Signing and hooks are disabled so it commits in any
- * environment, including a CI runner or a machine that enforces commit signing.
+ * A throwaway git repo, without signing or hooks, so it commits on any machine.
  * @param {string} prefix
- * @returns {string} the repo path
  */
 export function scratchRepo(prefix) {
   const repo = scratchDir(prefix);
@@ -55,10 +46,9 @@ export function scratchRepo(prefix) {
 }
 
 /**
- * Stage everything in `repo` and commit it, returning the new commit's sha.
+ * Commit everything in `repo` and return the new sha.
  * @param {string} repo
  * @param {string} message
- * @returns {string}
  */
 export function commit(repo, message) {
   git(repo, "add", "-A");
@@ -66,7 +56,7 @@ export function commit(repo, message) {
   return git(repo, "rev-parse", "HEAD").trim();
 }
 
-/** Remove every scratch directory made in this process. Call from `after`. */
+/** Call from `after`. */
 export function removeScratchDirs() {
   for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
   scratchDirs.length = 0;

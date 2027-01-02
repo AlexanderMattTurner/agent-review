@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
 """Plan and advance the credential ladder around the plugin read's action steps.
 
-PROBLEM CLASS — a retry policy GitHub Actions cannot loop. Each read is a
-`uses: anthropics/claude-code-action` step, and a workflow cannot repeat a `uses:`
-step, so review.yaml repeats ONE attempt step and ONE judge step through YAML
-aliases. This script is the loop body: `plan` orders the configured rungs once,
-and `next` runs after every attempt to judge it and arm the following one. The
-state lives in GITHUB_ENV's LADDER_* variables, so every copy is identical.
+PROBLEM CLASS — a retry policy GitHub Actions cannot loop. A workflow cannot repeat a
+`uses:` step, so review.yaml repeats ONE attempt step and ONE judge step through YAML
+aliases. The state lives in GITHUB_ENV's LADDER_* variables, so every copy is identical.
 
 The secrets never pass through here. The workflow hands this script each rung's
-KIND (oauth, metered or empty) and selects the token for an attempt itself, so no
-step but an attempt holds a credential, and each attempt holds only its own.
+KIND (oauth, metered or empty) and selects the token for an attempt itself.
 
   plan  env RUNG_<i>_KIND, REVIEW_TIMEOUT_SECONDS, MODEL, MODEL_LOW, PROMPT_FILE,
         EXTRA_INSTRUCTIONS_FILE, PR_NUMBER, REPO, DEFAULT_BRANCH, PR_INPUT_DIR. Writes the

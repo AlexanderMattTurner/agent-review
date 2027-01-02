@@ -1,19 +1,19 @@
-// Turn the review agent's structured findings (review.json) into ONE GitHub PR review (always a COMMENT — the merge consequence lives in the review-findings status gate, not the review event) with inline, line-anchored comments plus a summary body — Greptile style — for `gh api` to POST.
+// Turn the review agent's structured findings (review.json) into ONE GitHub PR review payload, with
+// inline comments and a summary body, for `gh api` to POST.
 //
-// Each finding names a (path, line, side). A comment on a line that is not part of the diff makes the whole reviews API call 422, so this parses the (sanitized) diff to learn which (path, line) positions are commentable on each side. An unanchorable NIT moves into the summary body; an unanchorable GATING finding gets a synthetic anchor (its file's first changed line, else the diff's first; RIGHT before LEFT, so a deletion-only diff still anchors) so it always opens the resolvable thread the status gate blocks on. Layer-1 sanitization edits within lines, never adds or removes them, so the sanitized diff is a faithful anchor source.
+// One comment on a line outside the diff makes the whole reviews API call 422, so this parses the
+// diff to learn which positions are commentable. Sanitizing edits within lines and never adds or
+// removes one, so the sanitized diff is a faithful anchor source.
 //
-// One deterministic recovery runs before spilling: the diff-view remap at remapDiffViewAnchor,
-// which rescues a finding whose `line` is an index into diff.txt rather than a NEW-file number.
-//
-// Contract with the caller: prints `PAYLOAD` on stdout when it wrote a payload to post, or `SKIP` (exit 0) when the reviewer ran but produced nothing. A MISSING or unparsable review.json means the reviewer crashed before writing its output, so this exits NON-ZERO instead of masquerading as a clean pass. Diagnostics go to stderr.
+// Prints `PAYLOAD` when it wrote a payload, or `SKIP` (exit 0) when the reviewer ran but produced
+// nothing. A MISSING or unparsable review.json exits NON-ZERO, because the reviewer crashed.
 import { readFileSync, writeFileSync } from "node:fs";
 import { modelText } from "./lib-model-text.mjs";
 import { readRunCost, formatDollars, plansLine } from "./lib-review-cost.mjs";
 
 // INVARIANT — every model-authored string passes through modelText exactly once, before any
-// trusted marker joins it; lib-model-text.mjs says why the order of its two steps matters.
+// trusted marker joins it.
 
-// The marker strings, from the table the bash readers also load.
 const MARKERS = JSON.parse(
   readFileSync(new URL("./lib/shared-names.json", import.meta.url), "utf8"),
 ).review_markers;
@@ -32,16 +32,13 @@ function skip(msg) {
   process.exit(0);
 }
 
-// A missing or unparsable review.json exits NON-ZERO, never SKIP.
 /** @param {string} msg @returns {never} */
 function fail(msg) {
   process.stderr.write(`::error::${msg}\n`);
   process.exit(1);
 }
 
-// A compact cost footnote carrying a hidden `review-cost` marker, plus how many PRs per week this
-// rate sustains on a Max 20x plan — the budget-relative form a reader reasons about. EXECUTION_FILE
-// is the cost.json the read job distilled from its log, which carries the log's own fields.
+// EXECUTION_FILE is the cost.json that the read job made from its log.
 function costFooter() {
   const { cost, model } = readRunCost();
   if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return "";
@@ -65,15 +62,11 @@ const summary = (await modelText(review.summary)).trim();
 // Optional Mermaid source; GitHub renders a `mermaid` fence in a review body as the diagram.
 const diagram = (await modelText(review.diagram)).trim();
 
-// Every review posts as a COMMENT; the review event carries no merge consequence at all. The merge
-// lever is the inline threads the review-findings status gate reads, never an
-// APPROVE/REQUEST_CHANGES verdict. review.json's `verdict` field is advisory prose the reviewer
-// folds into its own summary; nothing here acts on it.
+// The event carries no merge consequence: the status gate reads the inline threads. Nothing here
+// acts on review.json's `verdict`.
 const event = "COMMENT";
 
-// Severities that HOLD the merge, from the shared SSOT the status gate also reads
-// (config/review-severities.json), so the two sides cannot drift.
-// A gating finding ALWAYS opens a thread; only a nit may spill.
+// The status gate reads this same file.
 const SEVERITY_CONFIG = JSON.parse(
   readFileSync(
     new URL("../../config/review-severities.json", import.meta.url),
@@ -85,10 +78,11 @@ const GATING_SEVERITIES = new Set(SEVERITY_CONFIG.gating);
 const normSeverity = (s) =>
   typeof s === "string" ? s.trim().toLowerCase() : "";
 
-// Commentable (path, line) positions per side, parsed from the unified diff. Context lines are commentable on both sides; added lines on RIGHT, removed on LEFT. diffViewLines maps each 1-based physical line of diff.txt to the file coordinates of the content line there — the anchor space for the diff-view remap.
+// Commentable (path, line) positions per side. diffViewLines maps each 1-based line of diff.txt
+// to the file coordinates of its content.
 const rightOk = new Set();
 const leftOk = new Set();
-// The first commentable line per path and the first overall, per side — the synthetic-anchor ladder for a gating finding whose own anchor is not in the diff (nearest: its own file's first changed line; else the diff's first). A deletion-only diff has no RIGHT side at all, so the LEFT ladder is what keeps a gating finding on such a PR anchored rather than spilled.
+// The synthetic anchors for a gating finding that is not in the diff.
 const firstRightByPath = new Map();
 let firstRightOverall = null;
 const firstLeftByPath = new Map();
@@ -99,20 +93,16 @@ let path = null;
 let oldPath = null;
 let oldLine = 0;
 let newLine = 0;
-// How many old-side and new-side lines the current hunk still owes, from its own
-// `@@ -a,b +c,d @@` counts. A REMOVED line whose text starts with `-- ` emits the
-// diff line `--- foo`, and a header test alone reads that as a file header: the
-// line is skipped, `oldLine` never advances, and every LEFT anchor after it in
-// the file is off by one. Inside a hunk the counts say the line is content.
+// How many lines the current hunk still owes, from its own `@@` counts. A REMOVED line whose
+// text starts with `-- ` reads as `--- foo`, so only these counts tell it from a file header.
 let oldRemaining = 0;
 let newRemaining = 0;
 const inHunk = () => oldRemaining > 0 || newRemaining > 0;
 const diffLines = readFileSync(`${dir}/diff.txt`, "utf8").split("\n");
 for (let i = 0; i < diffLines.length; i++) {
   const raw = diffLines[i];
-  // Content lines start with '+', '-', ' ' or '\\', so a bare `diff --git ` is
-  // always a header. It closes an unbalanced hunk — a diff truncated mid-hunk
-  // would otherwise leave the budget open and swallow the next file's headers.
+  // No content line starts with `d`, so this is always a header. It closes the hunk of a diff
+  // that was truncated mid-hunk.
   if (raw.startsWith("diff --git ")) {
     oldRemaining = 0;
     newRemaining = 0;
@@ -127,9 +117,7 @@ for (let i = 0; i < diffLines.length; i++) {
   if (!inHunk() && raw.startsWith("+++ ")) {
     const target = raw.slice(4);
     const m = target.match(/^b\/(?<path>.*)$/);
-    // A deleted file's new-side header is /dev/null, which names no commentable
-    // file. Its LEFT anchors live under the path it had, so read that off the
-    // old-side header instead.
+    // A deleted file's new side is /dev/null, and its LEFT anchors live under its old path.
     path = m ? m.groups.path : target === "/dev/null" ? oldPath : target;
     continue;
   }
@@ -140,7 +128,7 @@ for (let i = 0; i < diffLines.length; i++) {
     if (m) {
       oldLine = Number.parseInt(m.groups.old, 10);
       newLine = Number.parseInt(m.groups.new, 10);
-      // An omitted count means 1, per `gitdiffcore`'s unified format.
+      // An omitted count means 1.
       oldRemaining = Number.parseInt(m.groups.oldCount ?? "1", 10);
       newRemaining = Number.parseInt(m.groups.newCount ?? "1", 10);
     }
@@ -178,16 +166,10 @@ for (let i = 0; i < diffLines.length; i++) {
 }
 
 /**
- * Recover a diff-view anchor. The reviewer reads `diff.txt` through a NUMBERED view, and models
- * routinely echo those numbers instead of the NEW-file numbers the anchoring rules demand. So when
- * a finding's (path, line) is not commentable but `line`, read as an index into `diff.txt`, lands
- * on a content line of the SAME path, it is remapped to that line's real file-side coordinates and
- * the finding posts inline. The same-path test is the evidence that the number was a diff-view
- * index and not a hallucination. A removed line anchors LEFT-only and a suggestion is RIGHT-only,
- * so a suggestion never rides a '-' remap.
- * @param {string} findingPath the finding's own path.
- * @param {number} viewLine a 1-based line number of diff.txt itself.
- * @param {boolean} hasSuggestion whether the finding carries a suggestion.
+ * Recover an anchor whose `line` is an index into diff.txt, which models often report instead of
+ * a NEW-file number. The same-path test is the evidence. A suggestion is RIGHT-only, so it never
+ * takes a '-' line.
+ * @param {string} findingPath @param {number} viewLine @param {boolean} hasSuggestion
  * @returns {{line: number|null, side: string}|null}
  */
 function remapDiffViewAnchor(findingPath, viewLine, hasSuggestion) {
@@ -202,10 +184,8 @@ const ICON = SEVERITY_CONFIG.icons;
 /** @param {string} sev */
 const icon = (sev) => ICON[sev] || "•";
 
-// Only a severity the ICON map renders is stamped, so the status gate
-// never learns one it cannot read. A finding of the accumulated read also carries
-// the read marker, so the gate judges it against `delta_gating` rather than
-// `gating`. That read runs once the pull request is otherwise ready to merge.
+// Only a severity the ICON map renders is stamped, so the status gate never learns one it cannot
+// read. The delta marker makes the gate judge by `delta_gating`.
 const DELTA_READ = process.env.REVIEW_READ === "delta";
 /** @param {string} sev */
 const severityMarker = (sev) =>
@@ -213,7 +193,7 @@ const severityMarker = (sev) =>
     ? `\n\n${MARKERS.severity_marker.replace("%s", () => sev)}${DELTA_READ ? `\n${MARKERS.delta_read_finding}` : ""}`
     : "";
 
-// A fence longer than any run of backticks in the text keeps model-authored text containing ``` from breaking out of the block and rendering as markdown.
+// The fence is longer than any run of backticks in the text, so the text cannot close it.
 /** @param {string} info @param {string} text @returns {string} */
 function fencedBlock(info, text) {
   const longest = Math.max(
@@ -228,11 +208,8 @@ function fencedBlock(info, text) {
 const commentableRight = (p, l) => l !== null && rightOk.has(`${p}\t${l}`);
 
 /**
- * The synthetic anchor for a gating finding whose own (path, line) is not commentable:
- * the finding's own file first, the diff's first changed line otherwise, and RIGHT before
- * LEFT at each step. LEFT is not a fallback for style — a deletion-only diff offers no
- * RIGHT-side line anywhere, so without it every gating finding on such a PR would spill
- * into the summary and the status gate would see no thread to hold the merge on.
+ * The finding's own file first, then the diff's first changed line, RIGHT before LEFT. A
+ * deletion-only diff has no RIGHT side.
  * @param {string|undefined} findingPath
  * @returns {{path: string, line: number, side: string}|null}
  */
@@ -256,11 +233,8 @@ function syntheticAnchor(findingPath) {
   return null;
 }
 
-/** One inline comment of the posted review. start_line/start_side ride along only
- * for a multi-line RIGHT-side range.
- * @typedef {{path: string, line: number, side: string, body: string,
- *            start_line?: number, start_side?: string}} ReviewComment
- */
+/** @typedef {{path: string, line: number, side: string, body: string,
+ *            start_line?: number, start_side?: string}} ReviewComment */
 
 /** @type {ReviewComment[]} */
 const comments = [];
@@ -278,10 +252,7 @@ for (const f of findings) {
   const side = hasSuggestion || f.side !== "LEFT" ? "RIGHT" : "LEFT";
   const ok = side === "LEFT" ? leftOk : rightOk;
 
-  // The anchor actually posted: the finding's own (line, side) when commentable,
-  // else the diff-view remap's recovery. start_line is remapped through the same
-  // coordinate space as its line — mixing a remapped line with a literal start
-  // would anchor a range that never existed.
+  // start_line is remapped with its line, or the two would name a range that never existed.
   let anchorLine = line;
   let anchorSide = side;
   let start = Number.isInteger(f.start_line) ? f.start_line : null;
@@ -307,8 +278,7 @@ for (const f of findings) {
       side: anchorSide,
       body: `${icon(sev)} ${detail}`,
     };
-    // Multi-line suggestion/anchor: keep it only when the whole RIGHT-side range
-    // is in the diff, else GitHub 422s the review.
+    // GitHub 422s the review unless the whole RIGHT-side range is in the diff.
     if (
       start &&
       start < anchorLine &&
@@ -318,7 +288,7 @@ for (const f of findings) {
       comment.start_line = start;
       comment.start_side = "RIGHT";
     }
-    // A `suggestion` renders as a GitHub suggested-change block the author applies with one click. It can only target the new file, so a finding carrying one is forced RIGHT.
+    // A suggested change can only target the new file.
     if (hasSuggestion && anchorSide === "RIGHT")
       comment.body += `\n\n${fencedBlock("suggestion", suggestion)}`;
     comment.body += severityMarker(sev);
@@ -327,11 +297,8 @@ for (const f of findings) {
     const where = f.path
       ? await modelText(`\`${f.path}${line ? `:${line}` : ""}\``)
       : "(general)";
-    // Per the SEVERITY_CONFIG a gating finding that cannot anchor gets a synthetic anchor: the
-    // gate reads only threads, so spilling it into the review body would let it ride through
-    // unresolvable — the one way this reviewer could silently lose its hold on a merge. The body
-    // says so, so the author reads it as PR-wide, and no suggestion rides a synthetic anchor,
-    // since it would edit a line the finding is not about. Only nits, advisory either way, spill.
+    // The gate reads only threads, so a gating finding in the summary body would hold nothing. It
+    // carries no suggestion here, because that would edit a line the finding is not about.
     const synthetic = GATING_SEVERITIES.has(sev) && syntheticAnchor(f.path);
     if (synthetic) {
       comments.push({
@@ -353,9 +320,7 @@ if (spill.length > 0)
   bodyParts.push(`#### Additional notes\n${spill.join("\n")}`);
 const body = bodyParts.join("\n\n").trim();
 
-// A review with nothing to say is noise, so skip it. The status gate does not
-// count a skipped run as a review, so a PR whose reviewer produced nothing
-// stays red rather than silently passing unreviewed.
+// The status gate does not count a skipped run as a review, so this PR stays red.
 if (comments.length === 0 && !body)
   skip("reviewer produced no findings and no summary");
 

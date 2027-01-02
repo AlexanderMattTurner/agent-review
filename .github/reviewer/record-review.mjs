@@ -1,13 +1,9 @@
 // Turn the plugin read's structured output (findings.json) into the review.json that
-// post-pr-review.mjs posts, and distil the read's cost into cost.json. Both files
-// travel to the post job; the execution log never does, because only the redacting
-// log upload may publish an agent transcript.
+// post-pr-review.mjs posts, and distil the read's cost into cost.json. The execution log
+// never travels to the post job, because only the redacting log upload may publish it.
 //
-// The SEVERITY is decided here, never by the model. The vendored code-review prompt
-// returns a category and a 0-100 confidence per finding; the table below maps the
-// pair onto the severities config/review-severities.json gates on. A finding under
-// the plugin's own 80 cut is dropped again here, so a stray low-confidence entry
-// cannot open a thread that holds the merge.
+// The SEVERITY is decided here, never by the model, which returns a category and a 0-100
+// confidence per finding.
 //
 // Env: PR_INPUT_DIR (holds findings.json; review.json and cost.json are written
 // here), EXECUTION_FILE (the winning attempt's log; empty writes a cost-less record).
@@ -34,10 +30,7 @@ export function severityOf(category, confidence) {
   throw new Error(`unknown finding category: ${JSON.stringify(category)}`);
 }
 
-/**
- * The review.json post-pr-review.mjs reads, from the plugin's structured output.
- * @param {{summary?: string, diagram?: string, findings?: any[]}} output
- */
+/** @param {{summary?: string, diagram?: string, findings?: any[]}} output */
 export function toReview(output) {
   const findings = [];
   for (const f of output.findings ?? []) {
@@ -64,8 +57,7 @@ export function toReview(output) {
 if (isMain(import.meta.url)) {
   const dir = process.env.PR_INPUT_DIR;
   if (!dir) throw new Error("PR_INPUT_DIR required");
-  // A missing findings.json throws: the read produced no verdict, and posting an
-  // empty review would record a read that never happened.
+  // A missing findings.json throws: an empty review would record a read that never happened.
   const output = JSON.parse(readFileSync(`${dir}/findings.json`, "utf8"));
   const review = toReview(output);
   writeFileSync(`${dir}/review.json`, JSON.stringify(review, null, 2));

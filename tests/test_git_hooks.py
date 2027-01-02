@@ -83,8 +83,7 @@ def test_pre_commit_fails_when_lint_staged_missing(hook_repo: Path) -> None:
 
 
 def test_pre_commit_fails_when_no_package_manager(hook_repo: Path) -> None:
-    """lint-staged installed but neither pnpm nor npm on PATH must fail loud —
-    this previously fell through an if/elif and exited 0 silently."""
+    """lint-staged installed but neither pnpm nor npm on PATH must fail loud."""
     (hook_repo / "package.json").write_text('{"name": "x"}')
     fake_bin = hook_repo / "node_modules" / ".bin"
     fake_bin.mkdir(parents=True)
@@ -134,10 +133,8 @@ def test_pre_push_fails_when_pre_commit_missing(hook_repo: Path) -> None:
 def test_pre_push_checks_every_range_when_body_consumes_stdin(
     hook_repo: Path,
 ) -> None:
-    """A multi-ref push must run the pushed-range check once per ref even when
-    a loop-body command reads stdin: a stdin-hungry pre-commit invocation used
-    to swallow the remaining ref lines, silently skipping every range but the
-    first."""
+    """A multi-ref push must run the pushed-range check once per ref, even when a
+    loop-body command reads stdin and could swallow the remaining ref lines."""
     heads = []
     for branch in ("a", "b"):
         subprocess.run(
@@ -188,15 +185,10 @@ def test_pre_push_noop_push_passes_without_tools(hook_repo: Path) -> None:
 def test_pre_push_annotated_tag_on_a_pushed_commit_needs_no_tools(
     hook_repo: Path,
 ) -> None:
-    """Pushing an annotated tag whose commit the remote already has introduces
-    no commits, so the hook must skip it rather than demand pre-commit.
-
-    An annotated tag puts the TAG OBJECT's sha on the ref line, which never
-    equals a ref the remote already has. Without the peel to `^{commit}` the
-    range reads as non-empty, and the hook refuses the push for want of a tool
-    it has no work for — which is how two releases published to npm with no tag
-    behind them.
-    """
+    """Pushing an annotated tag whose commit the remote already has introduces no
+    commits, so the hook must skip it rather than demand pre-commit. The ref line
+    carries the TAG OBJECT's sha, so without the peel to `^{commit}` the range
+    reads as non-empty."""
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=hook_repo,

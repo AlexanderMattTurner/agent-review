@@ -64,9 +64,8 @@ open(path, "w", encoding="utf-8").writelines(out)
 """
 
 
-# The markup `main`'s sanitizer threw on in agent-sanitizer#451. That PR fixed the
-# crash, so its fixtures and its description both quoted this text. The stub below
-# throws from `sanitize` on the first and from the exfil scan on the second.
+# Two markups an older agent-sanitizer threw on. The stub below throws from
+# `sanitize` on the first and from the exfil scan on the second.
 TEMPLATE_TAG = "<svg><template>"
 SCAN_CRASH_TAG = "<template.x>"
 
@@ -130,8 +129,7 @@ ESCAPE_SEQUENCE_STDERR = (
     "to output it anyway"
 )
 
-# What api.github.com/graphql answered `gh pr view` on 2026-08-09, which failed
-# the whole job and reddened the `Review findings resolved` gate on PR #3941.
+# A transient gateway answer from api.github.com/graphql.
 GATEWAY_TIMEOUT_STDERR = (
     "HTTP 504: We couldn't respond to your request in time. Sorry about that. "
     "Please try resubmitting your request and contact us if the problem "
@@ -157,19 +155,11 @@ def _fake_bins(
     association: str = "OWNER",
     labels: tuple[str, ...] = (),
 ) -> None:
-    """Put a fake `gh` and a fake `node` (the sanitizer stand-in: cats stdin) on PATH.
+    """Put a fake `gh` and a fake `node` (the sanitizer stand-in) on PATH.
 
-    The fake `gh` emits a `files`-file unified diff for `pr diff`, JSON for
-    `pr view`, and the files-API payload for `api …/files`. `diff_failure`
-    makes `pr diff` fail instead: "too_large" with GitHub's 406 message, or
-    "other" with an unrelated error. `flaky_budget` makes the first N calls of
-    ANY shape answer GitHub's 504, which is what the real API did on 2026-08-09.
-    `escape_byte` adds one hunk holding a literal ESC byte, mirroring the
-    payload `gh pr diff` would otherwise refuse to print. `added_line` adds
-    a hunk adding that one line, and `pr_body` is the PR description. `node_script` replaces the fake
-    `node`'s body. `association` and `labels` are what the REST read of the PR
-    answers: GitHub's `author_association` for its author, and its label names.
-    """
+    `diff_failure` makes `pr diff` fail with GitHub's 406 ("too_large") or an
+    unrelated error ("other"). `flaky_budget` makes the first N calls of ANY shape
+    answer 504. `association` and `labels` are what the REST read of the PR returns."""
     flaky = ""
     if flaky_budget:
         flaky = (
@@ -447,10 +437,9 @@ def test_normal_diff_is_sanitized_and_read(tmp_path: Path) -> None:
 def test_a_diff_with_a_raw_escape_byte_still_reaches_the_sanitizer(
     tmp_path: Path,
 ) -> None:
-    """`gh pr diff` refuses to emit a diff holding a raw terminal escape byte
-    unless --allow-escape-sequences is passed, so a PR carrying one (observed on
-    agent-sanitizer#320) would die before the sanitizer ever ran. Safe to pass
-    always: the bytes reach only the sanitizer below, never a real terminal."""
+    """`gh pr diff` refuses a diff holding a raw terminal escape byte unless
+    --allow-escape-sequences is passed. That is safe here: the bytes reach only the
+    sanitizer, never a real terminal."""
     proc, _, _ = _run(tmp_path, files=2, max_diff_lines=100, escape_byte=True)
     assert proc.returncode == 0, proc.stderr
     assert ESCAPE_SEQUENCE_STDERR not in proc.stderr
@@ -514,10 +503,9 @@ def test_a_sanitizer_that_throws_on_the_pr_still_reviews_it(
     tmp_path: Path, what: str, where: dict, out: str, report: str, stack: str
 ) -> None:
     """A throw from the package on the PR's own text fails open, so the review still
-    runs. That is what agent-sanitizer#451 hit: the fix for a crash quotes the
-    crashing input, first in its fixtures and then in its description. The report
-    tells the model what was skipped without quoting the input, and the stack goes
-    to the job log with workflow commands off."""
+    runs; a fix for a sanitizer crash quotes the crashing input. The report tells the
+    model what was skipped without quoting the input, and the stack goes to the job
+    log with workflow commands off."""
     proc, _, input_dir = _run(
         tmp_path,
         files=2,
@@ -830,10 +818,8 @@ def test_an_unrelated_gh_failure_stays_red(tmp_path: Path) -> None:
 def test_a_transient_api_fault_is_retried_rather_than_reddening_the_gate(
     tmp_path: Path,
 ) -> None:
-    """The 2026-08-09 incident: one `HTTP 504` from api.github.com/graphql failed
-    this script, so the required `Review findings resolved` gate stayed red and
-    PR #3941 could not merge until a human re-ran the workflow. Every `gh` read
-    here is retried, so the review still gets its input."""
+    """Every `gh` read here is retried, so one gateway error cannot leave the required
+    `Review findings resolved` gate red."""
     proc, _, input_dir = _run(tmp_path, files=3, max_diff_lines=100, flaky_budget=2)
     assert proc.returncode == 0, proc.stderr
     assert (input_dir / "diff.txt").read_text(encoding="utf-8").count("diff --git") == 3
@@ -877,8 +863,7 @@ def test_one_over_the_limit_is_sharded(tmp_path: Path) -> None:
     assert outputs["diff_lines"] == str(3 * LINES_PER_FILE)
 
 
-# The largest pull request the reviewer's source repository ever saw, in
-# sanitized diff lines. The shipped defaults must still SHARD a diff this size.
+# Large enough that the shipped defaults must SHARD the diff.
 LARGEST_PR_DIFF_LINES = 81_731
 
 
@@ -901,12 +886,8 @@ def test_the_shipped_bounds_still_shard_a_very_large_pr(tmp_path: Path) -> None:
 def test_a_reproducible_artifact_is_elided_before_the_diff_is_counted(
     tmp_path: Path,
 ) -> None:
-    """The caller's elider must be WIRED IN, and run before the count.
-
-    The single-context cap is spent in diff lines, so eliding after the count
-    would buy nothing. One esbuild bundle was 34.7% of all changed lines across the
-    last 55 merged PRs, which is why this runs before `wc -l`.
-    """
+    """The caller's elider must run before the count, because the single-context cap
+    is spent in diff lines."""
     _, outputs, input_dir = _run(
         tmp_path, files=2, max_diff_lines=100, bundle_lines=5000, elide=True
     )
@@ -919,13 +900,8 @@ def test_a_reproducible_artifact_is_elided_before_the_diff_is_counted(
 
 
 def test_the_sanitizer_never_reads_an_elided_artifact_body(tmp_path: Path) -> None:
-    """The elision runs BEFORE the sanitizer, whose cost is per byte.
-
-    A 14.7 MB diff that was 97% generated output spent 29 minutes in the sanitizer
-    and hit the review job's 30-minute timeout: no review posted, and the required
-    "Review findings resolved" check stayed red on a PR whose only fault was the
-    size of an artifact no reviewer reads.
-    """
+    """The elision runs BEFORE the sanitizer, whose cost is per byte, so a large
+    generated artifact cannot push the job past its timeout."""
     proc, _, _ = _run(
         tmp_path, files=2, max_diff_lines=100, bundle_lines=5000, elide=True
     )

@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
 # kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
-# Post the review agent's structured findings as ONE GitHub PR review with inline, line-anchored
-# comments and (where offered) one-click suggested edits. post-pr-review.mjs builds the reviews-API
-# payload from review.json; this posts it.
+# Post the review agent's structured findings as ONE GitHub PR review.
 #
-# The reviews API is ALL-OR-NOTHING, so one refused comment would throw away the whole read.
-# A rejection therefore DEGRADES: each finding posts as its own comment, and the summary posts
-# as a COMMENT review, which records the read. A finding still refused posts its text as a PR
-# comment, goes to REVIEWER_SHORTFALL_FILE, and puts UNPOSTED_FINDINGS_MARKER on the summary,
-# which holds the merge. A read that fell short also opens the hold thread.
+# The reviews API is ALL-OR-NOTHING, so a rejection DEGRADES: each finding posts as its own
+# comment, and the summary posts as a COMMENT review, which records the read. A finding still
+# refused posts its text as a PR comment and puts UNPOSTED_FINDINGS_MARKER on the summary,
+# which holds the merge.
 #
-# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, PR_INPUT_DIR; node with the scripts on the
-# module path. HEAD_SHA (the PR head sha) pins the review to the reviewed commit, and the degraded
-# path and the hold thread need it to anchor a comment at all. REVIEWER_SHORTFALL_FILE is optional.
+# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, PR_INPUT_DIR. HEAD_SHA pins the review to
+# the reviewed commit; the degraded path and the hold thread need it. REVIEWER_SHORTFALL_FILE is
+# optional.
 set -euo pipefail
 
 : "${PR:?PR number required}"
@@ -25,7 +22,6 @@ source "$_SCRIPT_DIR/lib/pr-reviews.bash"
 # shellcheck source=.github/reviewer/lib/review-threads.bash
 source "$_SCRIPT_DIR/lib/review-threads.bash"
 
-# The coverage stamp prepare wrote, stamped beside the read marker on BOTH posting paths.
 # Required: an unstamped delta review would read as covering the whole diff.
 COVERAGE_FILE="${PR_INPUT_DIR}/coverage.json"
 [[ -f "$COVERAGE_FILE" ]] || {
@@ -33,17 +29,15 @@ COVERAGE_FILE="${PR_INPUT_DIR}/coverage.json"
   exit 1
 }
 COVERAGE_STAMP="$(coverage_stamp_of "$COVERAGE_FILE")"
-# What the summary review carries to record the read. A sharded read that lost a leg
-# (INCOMPLETE_FILE) carries only INCOMPLETE_READ_MARKER, so it spends no budget and
-# claims no head, and the merge gate holds on it until a complete read.
+# A sharded read that lost a leg carries only INCOMPLETE_READ_MARKER, so it spends no budget
+# and claims no head, and the merge gate holds.
 INCOMPLETE_FILE="${PR_INPUT_DIR}/incomplete-read.txt"
 READ_STAMP="${WHOLE_DIFF_READ_MARKER}"$'\n'"${COVERAGE_STAMP}"
 [[ ! -f "$INCOMPLETE_FILE" ]] || READ_STAMP="$INCOMPLETE_READ_MARKER"
 REVIEW_READ="$(jq -r '.read // "first"' "$COVERAGE_FILE")"
 
-# raise_hold_if_short <refused-findings> — open the hold thread for a read that fell short,
-# AFTER the review that carries its shortfall marker: shortfall_hold_overridden accepts only
-# a thread at least as new as that review.
+# Call it AFTER the review that carries the shortfall marker: shortfall_hold_overridden accepts
+# only a thread at least as new as that review.
 raise_hold_if_short() {
   local refused="$1" prose
   [[ -f "$INCOMPLETE_FILE" ]] || ((refused > 0)) || return 0
@@ -69,16 +63,14 @@ raise_hold_if_short() {
   rm -f "$prose"
 }
 
-# The reviewer posts with the workflow GITHUB_TOKEN; GraphQL drops the `[bot]` suffix.
+# GraphQL drops the `[bot]` suffix.
 export REVIEWER_LOGIN_BARE="github-actions"
 
-# Exported for the `gh --jq` program that keeps the degraded path idempotent.
+# Exported for the `gh --jq` program.
 export DEGRADED_REVIEW_MARKER
 
-# Whether this PR already carries a completed degraded review, keyed on marker AND authorship,
-# so a comment quoting the marker cannot skip a real post. A failed read answers "not posted",
-# which records the read again rather than losing it. A run that crashed between the comments and
-# the summary leaves no marker, so its comments duplicate.
+# Keyed on marker AND authorship, so a comment quoting the marker cannot skip a real post. A run
+# that crashed before the summary leaves no marker, so its comments duplicate.
 degraded_review_already_posted() {
   local reviews
   reviews="$(retry_stdout gh api --paginate "repos/${GH_REPO}/pulls/${PR}/reviews" \
@@ -87,8 +79,7 @@ degraded_review_already_posted() {
   [[ -n "${reviews%%$'\n'*}" ]]
 }
 
-# GitHub refuses an issue-comment body over 65536 characters, so the salvaged text is packed
-# into as few comments as fit. Overridable so a test can reach the multi-part path.
+# GitHub refuses an issue-comment body over 65536 characters. A test overrides this limit.
 SALVAGE_BODY_LIMIT="${SALVAGE_BODY_LIMIT:-60000}"
 SALVAGE_MARKER="<!-- salvaged-review-findings -->"
 
@@ -108,8 +99,8 @@ post_salvaged_findings() {
       size=0
     fi
     if ((file_size > SALVAGE_BODY_LIMIT)); then
-      # A finding over the limit is truncated, not dropped. The cut drops the last line, so it
-      # never ends on a partial UTF-8 sequence. A tenth of the limit is held back for the marker.
+      # Dropping the last line keeps the cut off a partial UTF-8 sequence. A tenth of the limit
+      # is held back for the marker.
       head -c "$((SALVAGE_BODY_LIMIT - SALVAGE_BODY_LIMIT / 10))" "$file" | head -n -1 >>"$chunk"
       printf '\n<sub>[truncated — this finding is in full in the run log]</sub>\n\n' >>"$chunk"
     else
@@ -134,7 +125,7 @@ _post_one_salvage_comment() {
     cat "$findings"
   } >"$body"
   # A refused part must not stop the parts after it, and must not pass for posted either.
-  # echo-fallback-ok: the warning goes to stderr, so no URL list is fed a benign string
+  # echo-fallback-ok: the warning goes to stderr, not into the URL list
   retry_stdout gh api -X POST "repos/${GH_REPO}/issues/${PR}/comments" \
     -F body=@"$body" --jq '.html_url' ||
     {
@@ -144,9 +135,8 @@ _post_one_salvage_comment() {
   rm -f "$body"
 }
 
-# Post every finding as its own review comment, then the summary as the COMMENT review that records
-# the read. Comments go FIRST: a crash between the two must leave the PR unreviewed, not reviewed
-# with its findings missing.
+# Comments go FIRST: a crash between the two must leave the PR unreviewed, not reviewed with its
+# findings missing.
 post_review_comment_by_comment() {
   local one salvage_dir salvage_links salvage_lost total=0 failed=0 comment payload_comments
   if degraded_review_already_posted; then
@@ -163,7 +153,6 @@ post_review_comment_by_comment() {
   # An empty capture is zero findings, but a here-string feeds one empty LINE.
   [[ -z "$payload_comments" ]] || while IFS= read -r comment; do
     total=$((total + 1))
-    # The comment object VERBATIM plus the anchor commit, so every field rides along.
     jq -n --argjson c "$comment" --arg sha "$HEAD_SHA" '$c + {commit_id: $sha}' >"$one"
     # No `retry`: gh spells a 422 like a 502, so a refused anchor would sleep out the ladder.
     # `</dev/null` keeps gh off the loop's stdin. A lost finding raises the hold below.
@@ -182,7 +171,7 @@ post_review_comment_by_comment() {
   rm -f "$one"
   echo "posted $((total - failed)) of ${total} findings as individual review comments" >&2
 
-  # The refused findings' own text, onto the PR. Never fatal: it must not cost the summary review.
+  # Never fatal: a failed salvage must not cost the summary review.
   salvage_links=""
   salvage_lost="$(mktemp)"
   ((failed == 0)) ||
@@ -190,8 +179,7 @@ post_review_comment_by_comment() {
     salvage_links=""
   rm -rf "$salvage_dir"
 
-  # Re-deciding severities here would be a second copy of the gate's predicate.
-  # One line for report-reviewer-shortfall.sh. ANY lost finding is reported, whatever its severity.
+  # One line for report-reviewer-shortfall.sh, whatever the severity of the lost finding.
   if ((failed > 0)); then
     local where="the run log"
     # A PARTIAL loss still names the run log: the links alone would read as the whole set.
@@ -204,8 +192,7 @@ post_review_comment_by_comment() {
   fi
   rm -f "$salvage_lost"
 
-  # The summary review carries no comments, so no anchor can refuse it: this post MUST succeed,
-  # and a failure is a hard red. A refused finding adds UNPOSTED_FINDINGS_MARKER, which holds.
+  # The summary review carries no comments, so no anchor can refuse it. A failure is a hard red.
   local body shortfall_marker=""
   ((failed == 0)) || shortfall_marker=$'\n'"$UNPOSTED_FINDINGS_MARKER"
   body="$(mktemp)"
@@ -221,8 +208,7 @@ post_review_comment_by_comment() {
   raise_hold_if_short "$failed"
 }
 
-# A non-zero exit from the reader means the reviewer wrote no valid review.json: a RED step,
-# so a broken reviewer cannot masquerade as a clean pass.
+# A broken reviewer must not pass for a clean one.
 if ! status="$(REVIEW_READ="$REVIEW_READ" node "$_SCRIPT_DIR/post-pr-review.mjs")"; then
   echo "::error::the reviewer wrote no valid review.json — it likely crashed; see the reader's diagnostics above" >&2
   exit 1
@@ -246,7 +232,6 @@ if gh api -X POST "repos/${GH_REPO}/pulls/${PR}/reviews" \
   exit 0
 fi
 
-# gh names which comment GitHub refused, so the reason goes onto the log.
 cat "$api_err" >&2
 echo "::warning::the reviews API rejected the whole structured review; posting its findings comment-by-comment instead" >&2
 : "${HEAD_SHA:?HEAD_SHA required to anchor the degraded review comments}"

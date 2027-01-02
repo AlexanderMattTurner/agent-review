@@ -1,31 +1,15 @@
 #!/usr/bin/env bash
-# Decide whether the Claude reviewer skips this pull request, by reading its
-# COMMITS rather than the account that opened it.
+# Decide whether the Claude reviewer skips this pull request. A skip posts an approving
+# review, so every field read here must be one the pull request cannot choose: not its
+# title, and not its opener alone.
 #
-# The skip class routes a pull request to auto-approve-skipped-pr.sh, which posts
-# an approving review under the reviewer's identity. So every field the class
-# reads must be one the pull request cannot choose. The pull request's TITLE is
-# not, which is why no title reaches here. Nor is the OPENER on its own: the head
-# branch of a same-repo bot pull request is pushable by any collaborator, and the
-# caller re-runs this on `synchronize`, so a human commit pushed onto a
-# dependabot branch would take the approval its opener bought.
+# SENDER_TYPE is the type of the account that fired this event. An author email is free to
+# set, but a local commit cannot produce GitHub's own signature.
 #
-# PAYLOAD_SKIP carries the event-payload half of the class (a same-repo,
-# non-draft, bot-opened pull request). This adds two halves the PR cannot forge:
-#   * SENDER_TYPE — the account that fired THIS event is a bot. On `synchronize`
-#     that is the account that pushed, which no commit field can claim.
-#   * every commit on the pull request is authored by a bot account, carries a
-#     signature GitHub verified, and was committed by `web-flow`, the account
-#     GitHub signs its own server-side commits with. A commit's author is mapped
-#     from its author EMAIL, which `git commit --author` sets to any bot's address.
-#     A signature GitHub made itself is what a local commit cannot produce.
+# An unmapped or unsigned commit, or an unreadable API, prints skip=false.
 #
-# Fails CLOSED — a truncated commit list, an unmapped or unsigned commit, or an
-# unreadable API all print skip=false, which buys a real review rather than an
-# unread approval.
-#
-# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, PAYLOAD_SKIP, SENDER_TYPE,
-# GITHUB_OUTPUT.
+# Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, PAYLOAD_SKIP (the event-payload half),
+# SENDER_TYPE, GITHUB_OUTPUT.
 set -euo pipefail
 
 : "${PR:?PR number required}"
@@ -45,8 +29,6 @@ emit() {
 [[ "$SENDER_TYPE" == "Bot" ]] ||
   emit false "this event was fired by a ${SENDER_TYPE:-unknown} account, not a bot — this PR needs a real read"
 
-# --paginate walks past the 250-commit cap the `pulls/N/commits` list carries, so
-# a long PR is answered rather than silently truncated to its first page.
 # One verdict per commit: `ok`, or the first reason it is outside the class.
 verdicts="$(gh api --paginate "repos/$GH_REPO/pulls/$PR/commits" \
   --jq '.[] | if (.author.type // "unmapped") != "Bot"

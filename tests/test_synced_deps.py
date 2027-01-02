@@ -1,17 +1,12 @@
 """Every path a synced shell file names must be a path the sync delivers.
 
-template-sync copies the entries in ``SYNC_PATHS`` and nothing else. A synced
-script that names a template file OUTSIDE those entries therefore arrives
-downstream without it, and dies on the read — far from the cause, in a message
-that names neither the sync nor the missing entry. Three of these shipped:
-``install-mergiraf.sh`` and ``install-claude-cli.sh`` reading their version pins
-under ``.github/``, and ``.hooks/commit-msg`` passing commitlint a config under
-``config/`` that no consumer received unless it happened to be seeded with one.
+template-sync copies only the entries in ``SYNC_PATHS``. A synced script that
+names a template file OUTSIDE them arrives downstream without it and dies on the
+read, in a message that names neither the sync nor the missing entry.
 
-A reference is legitimate when the referenced file is CONSUMER-owned: the
-consumer supplies it and the synced reader tolerates its absence. Mark those with
-``# allow-unsynced: <path> — <reason>``. The annotation must NAME the path it
-excuses, so one exemption cannot blind the rest of the file.
+A reference is legitimate when the file is CONSUMER-owned and the synced reader
+tolerates its absence. Mark those with ``# allow-unsynced: <path> — <reason>``. The
+annotation must NAME the path, so one exemption cannot blind the rest of the file.
 """
 
 import functools
@@ -29,12 +24,9 @@ from ._helpers import REPO_ROOT
 TEMPLATE_SYNC_YAML = REPO_ROOT / ".github/workflows/template-sync.yaml"
 ALLOW = "allow-unsynced:"
 
-# Any slash-bearing token, optionally prefixed by the ${VAR}/ a script uses to
-# anchor itself at its own directory. Deliberately loose: this only nominates
-# CANDIDATES, and membership in the tracked-file set is what decides. Requiring a
-# dotted extension here is what a first draft did, and it silently missed both
-# `claude-cli-version` (no extension) and `commitlint.config.js` (two dots) — a
-# hole invisible while the tree was green.
+# Any slash-bearing token, with an optional ${VAR}/ anchor. Deliberately loose: it
+# nominates CANDIDATES, and the tracked-file set decides. Requiring an extension
+# would miss `claude-cli-version` and `commitlint.config.js`.
 PATH_LITERAL = re.compile(r"(?:\$\{\w+\}/)?[\w.\-/]*/[\w.\-]+")
 
 
@@ -77,12 +69,8 @@ def sync_paths() -> tuple[str, ...]:
 def is_delivered(path: str) -> bool:
     """Whether every consumer receives this file, modelling template-sync.sh.
 
-    Coverage by SYNC_PATHS is necessary but not sufficient. The sync subtracts
-    two sets, both matched EXACTLY (`is_excluded`, `is_opt_in`), and a guard
-    whose model is more permissive than the sync reintroduces the very
-    fail-open it exists to close — one level down, where only a downstream
-    break would ever reveal it.
-    """
+    The sync subtracts two sets from SYNC_PATHS (`is_excluded`, `is_opt_in`). A model
+    more permissive than the sync would pass a file that never arrives."""
     covered = next(
         (e for e in sync_paths() if path == e or path.startswith(e + "/")), None
     )

@@ -41,9 +41,8 @@ def _run(tmp_path: Path, package_json: str) -> subprocess.CompletedProcess:
 
 
 def test_never_published_no_publishconfig_is_not_applicable(tmp_path: Path) -> None:
-    """A non-private package that was never published and declares no
-    publishConfig is simply not an npm publisher: skip (exit 0) with guidance,
-    NOT a daily red alarm. RED before the fix: the old code exited 1 here."""
+    """A package that was never published and declares no publishConfig is not an npm
+    publisher: skip with guidance, NOT a daily red alarm."""
     result = _run(tmp_path, '{"name": "some-tool", "version": "0.0.0"}')
     assert result.returncode == 0, result.stderr
     assert "not an npm publisher" in result.stderr
@@ -63,7 +62,7 @@ def test_never_published_with_publishconfig_fails_loud(tmp_path: Path) -> None:
 
 
 def test_private_repo_still_skips(tmp_path: Path) -> None:
-    """The pre-existing private-repo skip must survive the new gating."""
+    """A private package skips too."""
     result = _run(tmp_path, '{"name": "some-tool", "private": true}')
     assert result.returncode == 0, result.stderr
     assert "does not publish to npm" in result.stderr

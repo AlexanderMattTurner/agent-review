@@ -1,22 +1,16 @@
 // Fold the review.json and cost.json every read leg uploaded into the ONE review.json and
-// cost.json that post-pr-review.sh posts, so a sharded PR gets a single review rather than N.
-// A diff small enough for one read has one leg, `whole`, and the fold hands its files through.
+// cost.json that post-pr-review.sh posts. A small diff has one leg, `whole`.
 //
-// The merge is deliberately dumb — concatenate findings, concatenate summaries — because every
-// shard read a disjoint slice of the same diff, so there is nothing to reconcile. Anchoring is
-// unaffected: post-pr-review.mjs resolves each finding against the FULL diff.txt, which every
-// shard's findings are still coordinates into.
+// Every shard read a disjoint slice, so findings and summaries only concatenate. Each finding
+// is a coordinate into the FULL diff.txt.
 //
-// INVARIANT — a fold never claims a read the legs did not deliver. When a leg left no review, the
-// review says which shards went unread and how many lines that leaves, the cost is dropped (a
-// partial sum renders exactly like a whole one), and INCOMPLETE_FILE tells post-pr-review.sh to
-// post it with no read marker and no coverage stamp, under a hold thread. A fold with no
-// leg at all throws: there is nothing to post.
+// INVARIANT — a fold never claims a read the legs did not deliver. When a leg left no review,
+// the review names the unread shards, the cost is dropped, because a partial sum looks whole,
+// and INCOMPLETE_FILE is written. A fold with no leg at all throws.
 //
 // Env: PR_INPUT_DIR (holds shards/manifest.json when the diff was sharded; review.json, cost.json
 // and INCOMPLETE_FILE are written here), SHARD_REVIEW_DIR (one `<leg>` directory per uploaded
-// leg: each artifact carries its own `<leg>/` and the download merges them).
-// GITHUB_OUTPUT, when set, gets complete=true|false.
+// leg). GITHUB_OUTPUT, when set, gets complete=true|false.
 import {
   appendFileSync,
   existsSync,
@@ -44,8 +38,8 @@ function plannedLegs(dir) {
 }
 
 /**
- * Each delivered leg's review and cost, keyed by leg name. A directory naming no planned leg
- * throws: it is an artifact this run did not plan, and folding it would review foreign bytes.
+ * Each delivered leg's review and cost. A directory naming no planned leg throws, because
+ * folding it would review foreign bytes.
  * @param {string} legDir SHARD_REVIEW_DIR
  * @param {Set<string>} planned
  * @returns {Map<string, {review: any, cost: import("./lib-review-cost.mjs").RunCost}>}
@@ -74,8 +68,7 @@ function deliveredLegs(legDir, planned) {
 }
 
 /**
- * The whole read's price: the sum of every leg, or nothing when any leg is missing or unpriced.
- * One model name only when every leg agrees.
+ * The sum of every leg's price, or nothing when any leg is missing or unpriced.
  * @param {{cost: import("./lib-review-cost.mjs").RunCost}[]} legs
  * @param {number} planned
  */
@@ -118,8 +111,7 @@ export function main({ env = process.env } = {}) {
   if (!manifest) {
     review = parts[0].review;
   } else {
-    // No verdict fold: the merge gate reads finding severities off the posted threads, and each
-    // shard's summary already states its own call. Diagrams describe one slice each, so none rides.
+    // No verdict fold: the merge gate reads severities off the posted threads.
     const findings = parts.flatMap((p) =>
       Array.isArray(p.review.findings) ? p.review.findings : [],
     );
@@ -128,7 +120,6 @@ export function main({ env = process.env } = {}) {
         typeof p.review.summary === "string" ? p.review.summary.trim() : "",
       )
       .filter(Boolean);
-    // Numbers, not adjectives: the reader can check this against the PR's own line count.
     const readLines = kept.reduce((sum, l) => sum + (l.lines ?? 0), 0);
     const coverage = complete
       ? `_Read ${manifest.total_lines} of ${manifest.total_lines} diff lines ` +

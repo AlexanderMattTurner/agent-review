@@ -1,18 +1,10 @@
 name: Review hand-off smoke
 
-# This repo's own review runs under pull_request_target, so it runs MAIN's
-# review.yaml and never the PR's. Nothing else runs the hand-off from a read
-# leg to the post job, so a layout change there merges unexercised.
+# This repo's own review runs MAIN's review.yaml, so nothing else runs a PR's change to the
+# hand-off from a read leg to the post job. The upload and download `with:` blocks mirror
+# review.yaml's; only the artifact prefix gains the case name.
 #
-# This runs that hand-off for real: each leg stages a stub review with
-# stage-leg-review.sh and uploads it as review.yaml's read job does, and each
-# fold downloads it as review.yaml's post job does, then runs
-# merge-shard-reviews.mjs and checks what it folded. The upload and download
-# `with:` blocks mirror review.yaml's; only the artifact prefix gains the case
-# name, so the three cases can share one run.
-#
-# PR-only, and excluded from template sync: consumers lack the reviewer files
-# it drives, and the PR leg is the one that can stop a bad change.
+# Excluded from template sync: consumers lack the reviewer files it drives.
 on:
   pull_request:
 

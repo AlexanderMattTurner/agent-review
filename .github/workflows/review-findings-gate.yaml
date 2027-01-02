@@ -1,62 +1,21 @@
-# Post the automated review's merge verdict as a COMMIT STATUS on a pull
-# request's head. Called by a consumer repository's own workflow; the predicate
-# and every script it runs come from THIS repository at the commit the caller
-# pinned on its `uses:` line, never from the repository under review.
+# Post the automated review's merge verdict as a COMMIT STATUS on a pull request's head. It is
+# red until the reviewer has read the pull request (or owes it no read), and while any
+# unresolved reviewer thread carries a gating finding. review-findings-gate.sh owns the model.
 #
-# WHAT IT DECIDES, in one sentence: red until the reviewer has read the pull
-# request (or owes it no read), red while any unresolved reviewer-rooted thread
-# still carries a gating finding, green otherwise. review-findings-gate.sh
-# carries the full model.
+# SECURITY — the caller fires on `pull_request_target`, so this job holds the base repository's
+# secrets. No PR-authored code is checked out or executed. The scripts come from this
+# repository's pinned clone, and the severity SSOT from the caller's DEFAULT BRANCH.
 #
-# ── Trust model ───────────────────────────────────────────────────────────────
+# The merge-queue leg stays in the consumer, because a called job's check run is named
+# `<caller job id> / <called job name>`. There, a local job named exactly like `status-context`
+# runs merge-group-gate.sh, as review-gate-context.yaml does here. That file must NEVER gain a
+# PR-event trigger: GitHub counts a `skipped` run of the required job as satisfying the check.
 #
-# The caller fires on `pull_request_target`, so this job holds the base
-# repository's secrets while a fork's pull request is what triggered them. Two
-# rules keep that safe:
-#   1. No PR-authored code is ever checked out or executed. The gate scripts come
-#      from this repository's pinned clone, and the consumer's severity SSOT is
-#      read from the caller's DEFAULT BRANCH — from the event payload GitHub
-#      writes, never the untrusted head and never the author-chosen base.
-#   2. The pull request is read only through the API, as data.
-# Least privilege: contents:read to fetch the config, statuses:write to post the
-# verdict, pull-requests:write to read the threads and free the re-check label.
-#
-# ── Why the merge-queue leg stays in the consumer ─────────────────────────────
-#
-# A called job's check run is named `<caller job id> / <called job name>`, so the
-# consumer keeps its merge_group leg as a local job named exactly like
-# `status-context`. That consumer file must NEVER gain a PR-event trigger: GitHub
-# counts a `skipped` run of the required job as satisfying the check.
-#
-# That local job runs merge-group-gate.sh, which evaluates the gate once per pull
-# request in the queued batch, as review-gate-context.yaml does here:
-#
-#   jobs:
-#     merge_gate:
-#       name: Review findings resolved # required-check: true
-#       runs-on: ubuntu-latest
-#       permissions: { contents: read, pull-requests: read }
-#       steps:
-#         - run: |
-#             git clone --no-tags https://github.com/<owner>/agent-review.git "$RUNNER_TEMP/r"
-#             git -C "$RUNNER_TEMP/r" checkout --detach <the sha your uses: pins>
-#         - env:
-#             MG_REF: ${{ github.event.merge_group.head_ref }}
-#             MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-#             # The BASE BRANCH, never merge_group.base_sha (the previous entry).
-#             MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
-#             SEVERITY_CONFIG: <your severity SSOT, from your default branch>
-#           run: bash "$RUNNER_TEMP/r/.github/reviewer/merge-group-gate.sh"
-#
-# ── What the CALLER must grant ────────────────────────────────────────────────
-#
-# The calling job needs `contents: read`, `statuses: write` and
-# `pull-requests: write`; without `statuses: write` the verdict POST 403s.
-#
-# The caller also needs a WORKFLOW-level `concurrency:` block keyed per pull
-# request and head sha, with `cancel-in-progress: false`, as review-gate.yaml
-# has; else the job-level group below posts a CANCELLED check run on the head.
-# Name it differently from `review-findings-gate-<pr>-<sha>`, or the job fails.
+# The calling job must grant `contents: read`, `statuses: write` and `pull-requests: write`.
+# The caller also needs a WORKFLOW-level `concurrency:` block keyed per pull request and head
+# sha, with `cancel-in-progress: false`, as review-gate.yaml has. Without it the job-level group
+# below posts a CANCELLED check run on the head. Name it differently from
+# `review-findings-gate-<pr>-<sha>`, or the job fails.
 name: Review-findings gate (reusable)
 
 on:
@@ -142,9 +101,9 @@ jobs:
       RECHECK_LABEL: ${{ inputs.recheck-label }}
     steps:
       - name: Remove the re-check command label
-        # UNCONDITIONAL and FIRST: a displaced `labeled` run executes zero steps,
-        # so the surviving run of the same head frees the label. A 404 is the
-        # no-op case (gh renders the status as "(HTTP 404)"; the body text varies by endpoint, so match the code); any other failure leaves the label stuck, so it warns.
+        # UNCONDITIONAL and FIRST: a displaced `labeled` run executes zero steps, so the
+        # surviving run of the same head frees the label. A 404 is the no-op case. Match the
+        # code, because the body text varies by endpoint.
         run: |
           if ! out="$(gh api -X DELETE "repos/${GH_REPO}/issues/${PR}/labels/${RECHECK_LABEL}" 2>&1)"; then
             case "$out" in

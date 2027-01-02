@@ -1,13 +1,9 @@
-"""The credential ladder's rungs, as one ordered table every reader derives from.
+"""The credential ladder's rungs, as one ordered table.
 
-PROBLEM CLASS — an ordered SET that GitHub Actions cannot express. A workflow
-cannot loop `uses:` steps and cannot index `secrets.*` by a computed name, so the
-reusable workflow repeats one attempt step per slot, and `review-ladder.py`
-orders the slots from this table at run time.
+PROBLEM CLASS — an ordered SET that GitHub Actions cannot express: a workflow
+cannot loop `uses:` steps or index `secrets.*` by a computed name.
 
-Standard library only, and the data file is resolved from `__file__`: the review
-jobs run this out of the vendored `.github/reviewer` tree on the system python3,
-with no virtualenv and no repository `git` context.
+Standard library only: the review jobs run this on the system python3.
 """
 
 import json
@@ -20,39 +16,25 @@ _NAMES = json.loads(
     )
 )
 
-# The wait before each attempt after the first, in attempt order: entry 0 precedes
-# attempt 2. The first attempt waits for nothing because nothing has failed yet. A
-# dead credential is rejected in about half a second, so back-to-back attempts would
-# spend the whole ladder inside one provider-side blip; these waits make the ladder
-# straddle it and still finish inside six minutes.
+# The wait before each attempt after the first. Without waits the whole ladder runs
+# inside one provider outage of a few seconds.
 BACKOFF_SECONDS = (10, 20, 30, 45, 60, 90, 90)
 
-# The free same-credential retry after the first attempt is not a rung, so it
-# carries its own wait. Ten seconds is the first credential step: long enough to
-# outlast a transient fault, short enough that a free retry cannot dominate wall clock.
+# The free same-credential retry is not a rung.
 FREE_RETRY_BACKOFF_SECONDS = 10
 
 
 @dataclass(frozen=True)
 class RungSpec:
-    """One credential slot: its 1-based number and the secret it reads.
-
-    Which credential is paid is not a property of the slot: the workflow reads
-    it off the credential's own shape.
-    """
+    """One credential slot: its 1-based number and the secret it reads."""
 
     index: int
     env_var: str
 
 
 def rungs() -> tuple[RungSpec, ...]:
-    """The ladder's slots, in slot order, from `lib/shared-names.json`.
-
-    INVARIANT — a table with more rungs than `BACKOFF_SECONDS` has waits is refused
-    rather than given a default. A silent default would let a ladder grown past the
-    schedule spend its new credentials back-to-back inside one blip, which is the
-    failure the waits exist to prevent.
-    """
+    """The ladder's slots, in slot order. INVARIANT — a table with more rungs than
+    waits is refused."""
     order = _NAMES["oauth_ladder_vars"]
     if len(order) > len(BACKOFF_SECONDS) + 1:
         raise ValueError(

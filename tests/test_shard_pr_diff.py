@@ -327,13 +327,8 @@ def test_github_output_carries_the_matrix(tmp_path: Path) -> None:
 
 
 def _real_git_diff(repo: Path, files: int, lines_per_file: int) -> bytes:
-    """A genuine `git diff` carrying the shapes a synthetic fixture never has.
-
-    Built by driving real git rather than pinning a commit from this repo's
-    history: a shallow clone (which is what CI checks out) cannot reach a historical
-    sha, so that fixture skipped in exactly the environment the test exists to
-    guard. Same generator as production — `git diff` — and it always runs.
-    """
+    """A genuine `git diff` carrying the shapes a synthetic fixture never has. Real
+    git builds it here, because CI's shallow clone cannot reach a historical sha."""
     run = lambda *a: subprocess.run(  # noqa: E731 - a local alias, not an API
         ["git", "-C", str(repo), *a], check=True, capture_output=True
     )

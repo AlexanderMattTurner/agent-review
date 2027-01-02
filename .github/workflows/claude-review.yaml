@@ -1,24 +1,17 @@
 name: Claude reviewers
 
-# The two automated PR reviewers: the first-pass reviewer and the Sonnet
-# merge-delta reviewer. Each job carries its own `permissions:`, base-only
-# checkout and `if:` guard, and declares its own concurrency group (never workflow-level, so the jobs never cancel one another).
-#
-# The merge-conflict auto-resolver stays in auto-resolve-conflicts.yaml: its head
-# checkout beside pull_request_target would trip CodeQL's file-scoped
-# untrusted-checkout query for these secrets-bearing jobs.
+# The conflict auto-resolver stays in auto-resolve-conflicts.yaml: its head checkout beside
+# pull_request_target would trip CodeQL's file-scoped untrusted-checkout query here.
 
-# The accumulated read is dispatched, so its run must say which pull request it
-# reads: dispatch-delta-review.sh attributes a failed read by this exact suffix.
+# dispatch-delta-review.sh attributes a failed read by this exact suffix.
 run-name: Claude reviewers${{ inputs.pr && format(' — PR {0}', inputs.pr) || '' }}
 
 on: # zizmor: ignore[dangerous-triggers] — reviewer jobs are base-only checkout + least privilege; see each job's header
-  # Each job's `if:` re-scopes it to its own events. pull_request_target runs the
-  # file from the base branch, so a change takes effect only once merged.
+  # pull_request_target runs the file from the base branch, so a change takes effect only
+  # once merged.
   pull_request_target: # not-required-check
     types: [opened, ready_for_review, synchronize, labeled]
-  # The accumulated read, dispatched by claude-reviewer-hold-clear.yaml's sweep and by
-  # claude-delta-review-dispatch.yaml. GITHUB_TOKEN may start a dispatch, which is why this is the trigger.
+  # The accumulated read. GITHUB_TOKEN may start a dispatch, which is why this is the trigger.
   workflow_dispatch:
     inputs:
       pr:
@@ -29,11 +22,8 @@ on: # zizmor: ignore[dangerous-triggers] — reviewer jobs are base-only checkou
 permissions: {}
 
 jobs:
-  # ────────────────────────────────────────────────────────────────────────────
-  # The skip decision, computed ONCE, from review-skipped-approval.yaml. `review`
-  # below negates its `skip` output, so every pull request is reviewed or approved,
-  # never neither and never both.
-  # ────────────────────────────────────────────────────────────────────────────
+  # `review` below negates this job's `skip` output, so every pull request is reviewed or
+  # approved, never neither and never both.
   classify:
     name: Reviewer skip routing
     # A dispatch carries no pull request payload.
@@ -46,20 +36,14 @@ jobs:
     uses: ./.github/workflows/review-skipped-approval.yaml
     with:
       reviewer-repository: ${{ github.repository }}
-      # This call is local, so the commit to run is this workflow file's own.
       reviewer-ref: ${{ github.sha }}
       status-context: Automated review posted
       unreviewed-state: failure
 
-  # ────────────────────────────────────────────────────────────────────────────
-  # Claude PR review (first pass), from this repository's reusable `review.yaml`,
-  # so a change to the reviewer reviews the pull request that makes it.
-  #
-  # The `permissions:` block below is the CEILING the called jobs are narrowed
-  # from; granting less ends the run in `startup_failure`.
-  # ────────────────────────────────────────────────────────────────────────────
+  # The `permissions:` block below is the CEILING the called jobs are narrowed from;
+  # granting less ends the run in `startup_failure`.
   review:
-    # The exact complement of `classify`. `labeled` is the on-demand hatch.
+    # `labeled` is the on-demand hatch.
     needs: classify
     # !cancelled() so the dispatch arm survives `classify` being skipped.
     if: >-
@@ -82,19 +66,16 @@ jobs:
     uses: ./.github/workflows/review.yaml
     with:
       reviewer-repository: AlexanderMattTurner/agent-review
-      # This call is local: `github.sha` names the base-branch commit this file runs
-      # from. The called workflow's `github.job_workflow_sha` fallback is empty, so without this input it refuses to clone.
+      # The called workflow's `github.job_workflow_sha` fallback is empty, so without this
+      # input it refuses to clone.
       reviewer-ref: ${{ github.sha }}
-      # Empty on every pull_request_target event; set only by the dispatch of the sweep or of
-      # claude-delta-review-dispatch.yaml.
+      # Empty on every pull_request_target event.
       pr-number: ${{ inputs.pr || '' }}
-      # Must equal `max_delta_reviews_per_pr` in config/review-severities.json, which
-      # the gate reads: a reviewer budget above the gate's lets a head merge while its read is still
-      # in flight.
+      # Must equal `max_delta_reviews_per_pr` in config/review-severities.json: a budget above
+      # the gate's lets a head merge while its read is still in flight.
       max-delta-reviews-per-pr: 0
-      # Re-post the `Automated review posted` verdict once the review exists: a review
-      # posted with the workflow GITHUB_TOKEN starts no workflow run. `${REVIEWER_DIR}`
-      # is the reviewer's own clone; `${PWD}` is the caller's checkout.
+      # A review posted with the workflow GITHUB_TOKEN starts no workflow run, so re-post the
+      # verdict here. `${PWD}` is the caller's checkout.
       post-review-command: |
         SEVERITY_CONFIG="${PWD}/config/review-severities.json" \
           UNREVIEWED_STATE=failure \
@@ -108,20 +89,10 @@ jobs:
       rung_6: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_FALLBACK_6 }}
       rung_7: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 
-  # This workflow deliberately does NOT arm auto-merge: only the flow that OPENS a
-  # pull request holds the facts that decision needs.
-
-  # ────────────────────────────────────────────────────────────────────────────
-  # Claude merge-delta review (Sonnet), of a PR's hand-authored MERGE-RESOLUTION
-  # deltas (`git show --remerge-diff`): content present in neither parent, which
-  # the net diff never isolates.
+  # Review a PR's hand-authored MERGE-RESOLUTION deltas: content present in neither parent.
   #
-  # SECURITY — same posture as the review job:
-  #   1. checks out the BASE branch, never the untrusted PR head;
-  #   2. brings the PR head in only as git OBJECTS, renders the remerge-diff with
-  #      the trusted renderer, and sanitizes it before the model sees it;
-  #   3. holds contents:read + pull-requests:write only; the post is advisory.
-  # ────────────────────────────────────────────────────────────────────────────
+  # SECURITY — checks out the BASE branch, never the untrusted PR head. The head comes in only
+  # as git OBJECTS, and the rendered diff is sanitized before the model sees it.
   merge_delta_review:
     name: Review the PR's merge-resolution deltas
     # Skip drafts and bot-authored PRs, and the `labeled` hatch.
@@ -131,7 +102,6 @@ jobs:
       github.event.pull_request.user.type != 'Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # A newer push supersedes an in-flight run. Keyed by PR number.
     concurrency:
       group: claude-merge-delta-review-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -180,7 +150,6 @@ jobs:
           fallback_oauth_token_6: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The workflow token directly; the action's OIDC exchange is not authorized here.
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          # Safe for the same reasons as the first-pass reviewer.
           allowed_non_write_users: "*"
           model: sonnet
           claude_args: >-

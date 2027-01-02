@@ -148,12 +148,10 @@ def test_skips_when_the_pinned_binary_is_installed_resolved_and_bound(
 def test_reinstalls_when_the_pin_or_the_binding_does_not_match(
     sandbox: Path, installed_version: str, driver_dir: str | None, on_path: bool
 ) -> None:
-    """Each arm is a state where the destination's binary is not provably the one
-    this checkout merges through, so the download must be attempted. Two are the
-    environment or the config changing under a checkout the first three call
-    settled: a foreign mergiraf ahead on PATH is what auto-resolve/prepare.sh
-    would run, and a driver an older revision of this script bound names the
-    right binary with arguments this revision no longer writes."""
+    """In each state the destination's binary is not provably the one this checkout
+    merges through, so the download must be attempted. auto-resolve/prepare.sh runs
+    the first mergiraf on PATH, and a stale driver can name the right binary with
+    arguments the script no longer writes."""
     dest = install_binary(sandbox, installed_version)
     if driver_dir == "stale-args":
         bind_driver(sandbox, f"'{dest / 'mergiraf'}' merge --git %O %A %B -t 5")
@@ -283,14 +281,10 @@ def test_a_failed_contract_probe_unbinds_the_driver(
 
 
 def test_a_digest_mismatch_refuses_before_installing(sandbox: Path) -> None:
-    """The pinned digest is the supply-chain anchor, so a tarball that does not
-    match it must abort before anything reaches the destination.
-
-    `sha256sum` and `tar` are the real ones here — only `curl` is stubbed, and it
-    serves a WELL-FORMED tarball carrying a working `mergiraf`. That is what
-    makes the refusal the only thing standing between this run and an installed
-    binary: deleting the digest check leaves `tar` and `install` both succeeding.
-    """
+    """A tarball that does not match the pinned digest must abort before anything
+    reaches the destination. Only `curl` is stubbed, and it serves a WELL-FORMED
+    tarball with a working `mergiraf`, so without the digest check the install
+    would succeed."""
     (sandbox / ".github" / "tool-versions.sh").write_text(
         f"MERGIRAF_VERSION=v{PINNED_VERSION}\nMERGIRAF_SHA256_linux_amd64={'0' * 64}\n",
         encoding="utf-8",

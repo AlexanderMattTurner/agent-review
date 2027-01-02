@@ -33,12 +33,10 @@ def _run(
     max_delta_reviews: str = "1",
     read_kind: str = "first",
 ) -> tuple[subprocess.CompletedProcess, str, str]:
-    """Drive the REAL script with a `gh` stub answering the shared reviews query
-    with one NDJSON node per entry in `review_states`, oldest first (nothing at
-    all for an empty tuple — how "never reviewed" reaches the script), the
-    workflow-runs listing with `runs`, and every per-run jobs listing with `jobs`
-    (the script's own jq does the filtering). The number of entries is what the
-    script compares against MAX_REVIEWS_PER_PR. Returns (proc, skip, argv)."""
+    """Drive the REAL script with a `gh` stub. The reviews query answers one NDJSON
+    node per `review_states` entry, oldest first; an empty tuple means "never
+    reviewed". The workflow-runs listing answers `runs`, and every per-run jobs
+    listing answers `jobs`. Returns (proc, skip, argv)."""
     gh = tmp_path / "gh"
     nodes = "".join(
         "printf '"

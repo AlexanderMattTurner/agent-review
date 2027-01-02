@@ -36,12 +36,9 @@ def _workspace() -> dict:
 def _github_owner(repository: str) -> str:
     """Owner of an npm `repository` value, lowercased.
 
-    Accepts the full-URL forms, whose prefixes vary (`git+https://`, `git://`,
-    `ssh://git@`) but which all carry `github.com/<owner>/<repo>`, and npm's
-    `github:<owner>/<repo>` and bare `<owner>/<repo>` shorthands. Anything else
-    — a non-GitHub host — has no owner to compare and fails loudly rather than
-    granting an unverifiable exemption.
-    """
+    Accepts any URL carrying `github.com/<owner>/<repo>`, and npm's
+    `github:<owner>/<repo>` and bare `<owner>/<repo>` shorthands. A non-GitHub host
+    fails loudly rather than granting an unverifiable exemption."""
     _, on_github, after_host = repository.partition("github.com")
     path = after_host if on_github else repository.removeprefix("github:")
     assert "://" not in path, (

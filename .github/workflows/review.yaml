@@ -1,28 +1,18 @@
-# Read ONE pull request with Anthropic's `code-review` plugin, run through
-# `anthropics/claude-code-action`, and post the findings as one GitHub review. A
-# diff too large for one context is split per file, each slice is read by its own
-# leg of the `read` matrix, and `post` folds the legs into that one review.
-# Called by a consumer repository's own workflow; every script it runs comes from
-# THIS repository at the commit the caller pinned on its `uses:` line, never from
-# the repository under review.
+# Read ONE pull request with Anthropic's `code-review` plugin and post the findings as one
+# GitHub review. A diff too large for one context is split per file, each slice is read by its
+# own leg of the `read` matrix, and `post` folds the legs into that one review. Every script
+# comes from THIS repository at the commit the caller pinned on its `uses:` line.
 #
-# ── Trust model ───────────────────────────────────────────────────────────────
-#
-# The caller fires on `pull_request_target`, so these jobs hold the base
-# repository's secrets while a fork's pull request is what triggered them. Three
-# rules keep that safe, and every job below holds all three:
-#   1. The checkout is the caller's DEFAULT BRANCH, from the event payload GitHub
-#      writes — never the untrusted PR head, and never the author-chosen base. Nothing
-#      requires a PR to target the default branch, so a `base.ref` checkout would run
-#      branch A's rewritten machinery while PR B's own diff stays clean.
-#   2. The PR's changes are read only as DATA in `prepare` (never checked out,
-#      and no diff driver runs), and they pass the agent-sanitizer before the
-#      agent sees them. The agent has no shell and no network tool.
-#   3. Least privilege per job. `read`, the only job that runs a model, holds
-#      `contents: read` alone and posts nothing, in every matrix leg. `post` and
-#      `gate` hold the write scopes and run no model.
-# A successful prompt injection can shape the findings `post` turns into a
-# review; it cannot push code, merge, or reach any other scope.
+# SECURITY — the caller fires on `pull_request_target`, so these jobs hold the base repository's
+# secrets while a fork's pull request can trigger them. Every job below holds three rules:
+#   1. The checkout is the caller's DEFAULT BRANCH, never the untrusted PR head and never the
+#      author-chosen base: a `base.ref` checkout would run branch A's rewritten machinery.
+#   2. The PR's changes are read only as DATA in `prepare`, and they pass the agent-sanitizer
+#      before the agent sees them. The agent has no shell and no network tool.
+#   3. Least privilege per job. `read`, the only job that runs a model, holds `contents: read`
+#      alone and posts nothing. `post` and `gate` hold the write scopes and run no model.
+# A successful prompt injection can shape the findings `post` turns into a review; it cannot
+# push code, merge, or reach any other scope.
 name: Claude PR review (reusable)
 
 on:
@@ -253,8 +243,7 @@ jobs:
       group: claude-pr-review-${{ needs.decide.outputs.pr }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # The sanitizer's cost is per byte, and a 14.7 MB diff once spent 29 minutes
-    # there; the elide command is what keeps a generated-file diff inside this.
+    # The sanitizer's cost is per byte; the elide command keeps a generated-file diff inside this.
     timeout-minutes: 30
     permissions:
       contents: read # check out the caller's trusted default branch
@@ -710,10 +699,9 @@ jobs:
 
       - &gate-repost
         name: Re-evaluate the caller's merge gate on the LIVE head
-        # The review posted with the workflow GITHUB_TOKEN fires no workflow, so this
-        # is the only step that posts a verdict. The head is read LIVE: a push that
-        # landed during the read yields to this run. The event's sha is the fallback. A verdict on the event's sha alone would leave the live head
-        # with none that any event can clear.
+        # The review posted with the workflow GITHUB_TOKEN fires no workflow, so this is the only
+        # step that posts a verdict. The head is read LIVE, because a push can land during the
+        # read; the event's sha is the fallback.
         if: always() && inputs.post-review-command != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

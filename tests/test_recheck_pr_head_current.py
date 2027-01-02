@@ -24,12 +24,10 @@ def _run(
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess, str]:
     """Drive the REAL script with a `gh` stub answering the head read with
-    `live_sha` (or dying, when fail is set). The stub refuses any argv that is
-    not the expected single-field head read, so a typo'd command or jq path
-    cannot silently read as "empty head" and pass every test through the
-    fail-open arm. It stands in only for the two answers a real GitHub cannot be
-    driven to give — an exhausted retry ladder, and a successful read of nothing.
-    `test_the_head_read_runs_over_graphql` drives the real gh. Returns (proc, stale)."""
+    `live_sha`, or dying when `fail` is set. Returns (proc, stale).
+
+    The stub refuses any other argv, so a typo'd command cannot read as "empty
+    head" and pass through the fail-open arm."""
     guard = (
         'case "$*" in *"pr view 42"*"--json headRefOid"*"--jq .headRefOid"*) ;; '
         "*) exit 9 ;; esac\n"
@@ -54,8 +52,7 @@ def _run(
             "REPO": "owner/repo",
             "PR": "42",
             "EVENT_HEAD_SHA": EVENT_HEAD,
-            # Only the delay is test-tuned, so the fail case still exercises the
-            # real "ladder exhausted" path.
+            # Only the delay is tuned, so the real retry ladder still runs out.
             "RETRY_BASE_DELAY": "0",
         },
     )
@@ -95,10 +92,8 @@ def test_empty_live_head_fails_toward_reviewing(tmp_path: Path) -> None:
 
 
 def test_the_head_read_runs_over_graphql(tmp_path: Path) -> None:
-    """Real gh against a localhost GitHub, which is the only thing that can say
-    which budget the read spends: gh resolves `pr view` over GraphQL, budgeted
-    apart from the REST requests a push already exhausts. Both directions run
-    here, so the answer is pinned as well as the route."""
+    """Real gh against a localhost GitHub shows which budget the read spends: gh
+    resolves `pr view` over GraphQL, budgeted apart from REST."""
     with FakePrStatus(tmp_path, pr=42) as server:
         server.head_sha = EVENT_HEAD
         proc, stale = _run(tmp_path, env=server.env)
@@ -113,14 +108,10 @@ def test_the_head_read_runs_over_graphql(tmp_path: Path) -> None:
 
 
 def test_the_stale_bail_gates_the_read_but_not_the_gate_re_post() -> None:
-    """Wiring: stale=true must turn off the paid read (prepare's step, whose
-    `prepared` output every read leg keys off) and so the log staging inside
-    those legs, while the merge-gate re-post deliberately carries NO stale
-    clause: it skips with prepare, because the verdict it would post is for a
-    head the PR no longer has, and the queued run for the live head posts its
-    own. The step ids are load-bearing strings — a rename or dropped clause
-    makes every gate read an empty output and fail silently open, so this is
-    what pins them."""
+    """stale=true must turn off the paid read, which keys off prepare's `prepared`
+    output. The merge-gate re-post carries NO stale clause: the queued run for the
+    live head posts its own verdict. A renamed step id or dropped clause makes a
+    gate read an empty output and fail open."""
     jobs = workflow_jobs(WORKFLOW)
     steps = jobs["prepare"]["steps"]
     fresh = next(s for s in steps if s.get("id") == "fresh")
@@ -130,9 +121,7 @@ def test_the_stale_bail_gates_the_read_but_not_the_gate_re_post() -> None:
         "(needs.decide.outputs.recheck == 'true' || github.event.action != 'synchronize')"
         in cond
     ), "the bail must cover the first-review events; only the opt-in is exempt"
-    # The head DECIDE resolved, not the payload's: a dispatch run carries no
-    # pull request payload, so the payload's sha is empty there and the bail
-    # would compare the live head against nothing.
+    # The head DECIDE resolved: a dispatch run's payload carries no sha.
     assert fresh["env"]["EVENT_HEAD_SHA"] == "${{ needs.decide.outputs.head_sha }}"
     gated = {
         s.get("id") or str(s.get("uses", "")).rsplit("/", 1)[-1]
@@ -140,16 +129,14 @@ def test_the_stale_bail_gates_the_read_but_not_the_gate_re_post() -> None:
         if "steps.fresh.outputs.stale != 'true'" in str(s.get("if", ""))
     }
     assert "prepare" in gated, gated
-    # The read legs, and the log staging inside them, run only on a head prepare
-    # read fresh: `prepared` is false whenever the bail fired.
+    # `prepared` is false whenever the bail fired, which skips the read legs.
     assert (
         "steps.prepare.outputs.stale != 'true'"
         in jobs["prepare"]["outputs"]["prepared"]
     )
     assert "needs.prepare.outputs.prepared == 'true'" in jobs["read"]["if"]
     assert any(s.get("id") == "stage_logs" for s in jobs["read"]["steps"])
-    # The caller's merge-gate re-post, which runs the caller's own
-    # `post-review-command` — what a consumer points at its findings gate.
+    # The caller's merge-gate re-post, which runs its `post-review-command`.
     gates = [
         s
         for job in ("post", "gate")

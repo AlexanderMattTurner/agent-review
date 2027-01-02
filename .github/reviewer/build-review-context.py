@@ -2,16 +2,10 @@
 """Collect the trusted tree's OTHER mentions of the identifiers a diff changes.
 
 PROBLEM CLASS — a fix applied to the site that failed rather than to the class.
-The reviewer reads the diff and the diff alone, so a change to one caller of a
-helper looks complete: the sibling caller with the same defect is in the base
-tree, which nothing puts in front of the model. Observed shape: a probe whose
-non-zero status one caller learned to report while the caller beside it kept
-reading every status as "nothing there".
+The diff alone cannot show the reviewer a sibling caller with the same defect.
 
 This runs in the BASE checkout, so every line it emits is trusted repository
-content, not PR-authored text. It is a PRE-FILTER: it lists where each name is
-used and judges nothing. The caps keep a common name (and a very wide diff) from
-spending the model's context on noise.
+content, not PR-authored text. It lists where each name is used and judges nothing.
 
 Env/flags: --diff (the sanitized diff), --out (context.txt), --repo-dir (the
 checkout to search, default `.`).
@@ -28,30 +22,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # pylint: disable=wrong-import-position  # must follow the sys.path insert above
 from _diff_sections import file_path_of, split_into_files  # noqa: E402
 
-# An identifier worth searching for: a name specific enough that its other
-# mentions are about the same thing. A short lowercase word (`path`, `name`) is
-# not — it matches every file in the tree and buys the reader nothing.
+# A short lowercase word (`path`, `name`) matches every file, so it is not searched.
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MIN_LENGTH = 8
 
 # How many identifiers are searched, most interesting first.
 MAX_IDENTIFIERS = 40
-# Past this many hits a name is too common to be about one thing, so it is
-# dropped rather than truncated: a truncated list reads as the whole set.
+# A name with more hits is dropped, because a truncated list reads as the whole set.
 MAX_HITS_PER_IDENTIFIER = 12
-# The whole file's budget. A diff touching hundreds of names must not push the
-# diff itself out of the model's context.
+# The whole file's budget, so that it cannot push the diff out of the model's context.
 MAX_TOTAL_LINES = 1500
-# A hit longer than this is truncated: one minified line can be the whole budget.
+# A longer hit is truncated: one minified line can be the whole budget.
 MAX_HIT_CHARS = 300
-# The search is an optimization, so a tree too large to walk in this many seconds
-# yields a stated gap instead of a red review job.
+# Past this, the output states a gap; the review job stays green.
 SEARCH_TIMEOUT_SECONDS = 120
 
 
 def changed_paths(diff_text: str) -> set[str]:
-    """The diff's file paths, which the search excludes: the whole question is
-    where ELSE the tree mentions these names."""
+    """The diff's file paths, which the search excludes."""
     _, files = split_into_files(diff_text)
     return {file_path_of(section) for section in files}
 
@@ -59,10 +47,8 @@ def changed_paths(diff_text: str) -> set[str]:
 def identifiers_of(diff_text: str) -> list[str]:
     """The identifiers to search, most interesting first.
 
-    A name on BOTH an added and a removed line is a contract the diff CHANGED,
-    which is where a sibling caller matters most, so it ranks above a name the
-    diff only adds or only removes. Frequency in the diff breaks the tie.
-    """
+    A name on BOTH an added and a removed line is a contract the diff CHANGED, so
+    it ranks first. Frequency in the diff breaks the tie."""
     _, files = split_into_files(diff_text)
     added: dict[str, int] = {}
     removed: dict[str, int] = {}
@@ -93,13 +79,9 @@ def identifiers_of(diff_text: str) -> list[str]:
 
 
 def search(repo_dir: Path, names: list[str], exclude: set[str]) -> tuple[str, bool]:
-    """Every tracked line outside `exclude` that mentions one of `names`.
-
-    ONE `git grep` for the whole set: a per-name walk of a large tree costs a
-    process and a full traversal each. `--fixed-strings --word-regexp` because
-    these are names, not patterns — a name holding a regex metacharacter would
-    otherwise search for something else. Returns (output, complete).
-    """
+    """Every tracked line outside `exclude` that mentions one of `names`, and
+    whether the search completed. One `git grep` covers the whole set, because each
+    name would otherwise cost a full traversal."""
     if not names:
         return "", True
     command = ["git", "-C", str(repo_dir), "grep", "-n", "-I", "-F", "-w"]
@@ -124,11 +106,7 @@ def search(repo_dir: Path, names: list[str], exclude: set[str]) -> tuple[str, bo
 
 def code_of(line: str) -> str:
     """The source text of a `git grep -n` hit, without its `path:lineno:` prefix.
-
-    The prefix is not the code, and reading it as code attributes a hit to every
-    queried name the PATH happens to contain — one name that is also a directory
-    name then collects every hit under it.
-    """
+    The path can itself contain a queried name."""
     parts = line.split(":", 2)
     return parts[2] if len(parts) == 3 else line
 
@@ -136,13 +114,8 @@ def code_of(line: str) -> str:
 def group_hits(output: str, names: list[str]) -> dict[str, list[str]]:
     """Each name's hits, dropping a name with more than the per-name cap.
 
-    One grep answered every name, so a line is attributed to each queried name it
-    mentions — a line mentioning two of them is about both. Attribution matches
-    the way `search` asked git grep to: by WORD, over the code alone. A substring
-    test re-attributes `foo`'s hits to every line holding `foo_bar`, and past the
-    cap a name is DROPPED rather than truncated, so one busy longer name deletes
-    the shorter name's section outright.
-    """
+    Match by WORD over the code alone, as `search` does. A substring test would
+    count `foo_bar` lines as hits for `foo` and push `foo` past the cap."""
     hits: dict[str, list[str]] = {name: [] for name in names}
     dropped: set[str] = set()
     patterns = {name: re.compile(rf"\b{re.escape(name)}\b") for name in names}

@@ -1,9 +1,7 @@
 /** CLI entry-point helper for the reviewer's scripts.
  *
- * A separate copy of the helper in `.claude/hooks/lib-hook-io.mjs`, not an
- * import of it. The `.claude/hooks/` tree is staged alone in places, so it must
- * not import across its boundary. The hook-side `isMain` also reads module
- * state that only an esbuild bundle needs, and no reviewer script is bundled.
+ * A separate copy of the helper in `.claude/hooks/lib-hook-io.mjs`. That tree is
+ * staged alone in places, so it must not import across its boundary.
  */
 
 import { pathToFileURL } from "node:url";

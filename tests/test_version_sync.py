@@ -1,32 +1,15 @@
 """Drift guard: tool version pins must agree across every file that pins them.
 
-Versioned tools are pinned in more than one place, and a mismatch makes local
-hooks behave differently from CI:
+A mismatch makes local hooks behave differently from CI. The pinned tools:
 
-  ruff:
-    - .claude/hooks/session-setup.sh   (uv_install_if_missing ruff "ruff==X")
-    - .pre-commit-config.yaml          (ruff-pre-commit rev: vX)
+  ruff            session-setup.sh, .pre-commit-config.yaml
+  zizmor          session-setup.sh, .pre-commit-config.yaml, zizmor.yaml
+  python          .python-version, .pre-commit-config.yaml, pre-commit.yaml
+  ci-truth-serum  .pre-commit-config.yaml, sync-required-checks.yaml
 
-  zizmor:
-    - .claude/hooks/session-setup.sh   (uv_install_if_missing zizmor "zizmor==X")
-    - .pre-commit-config.yaml          (additional_dependencies: ["zizmor==X"])
-    - .github/workflows/zizmor.yaml    (uvx zizmor==X)
-
-  python (the interpreter pre-commit's Python-based hooks run under):
-    - .python-version
-    - .pre-commit-config.yaml          (default_language_version: python:)
-    - .github/workflows/pre-commit.yaml (actions/setup-python python-version:)
-
-  ci-truth-serum (the workflow-honesty lints and their ruleset apply tool):
-    - .pre-commit-config.yaml          (rev: <sha> on the ci-truth-serum repo)
-    - .github/workflows/sync-required-checks.yaml (pip install git+...@<sha>)
-    A mismatch means the lint that classifies required-check annotations and
-    the tool that applies them to the branch ruleset parse with different
-    versions.
-
-This test is the machine-checkable form of the "keep in sync" comments in
-session-setup.sh and .pre-commit-config.yaml. Each case is checked
-independently so a failure names the exact file pair that drifted.
+The python pin is the interpreter pre-commit's Python-based hooks run under. A
+ci-truth-serum mismatch means the lint that classifies required-check annotations
+and the tool that applies them to the branch ruleset parse differently.
 """
 
 import re
@@ -37,10 +20,8 @@ import pytest
 
 from tests._helpers import REPO_ROOT
 
-# Each pinned tool is spelled in bash (session-setup.sh), YAML (.pre-commit-config,
-# workflows), and a plain version file — three languages/processes with no shared
-# runtime source to hoist the value into, so the duplication can't be eliminated;
-# the honest move is to keep the guard and mark it in the open.
+# The pins live in bash, YAML, and a plain version file, with no shared runtime
+# source to hoist the value into, so this guard has to stay.
 pytestmark = pytest.mark.drift_guard(
     "pins live in bash, YAML, and workflow files — no shared runtime source"
 )
@@ -58,14 +39,9 @@ SYNC_REQUIRED_CHECKS_WORKFLOW = (
 def _search(
     pattern: str, path: Path, *, flags: int = 0, group: int | tuple[int, ...] = 1
 ) -> str:
-    """Return the named capture group(s) of *pattern* in *path*, or fail loudly.
+    """Return the named capture group(s) of *pattern* in *path*, joined with `@`.
 
-    Several groups are joined with `@`, so a pin whose identity is more than a
-    version — an owner plus a sha — compares as one string.
-
-    Failing when the pattern matches nothing keeps the test from passing
-    vacuously if a source file is restructured and a pin moves or disappears.
-    """
+    Fails when the pattern matches nothing, so a moved pin cannot pass vacuously."""
     m = re.search(pattern, path.read_text(), flags)
     assert m, f"Pattern {pattern!r} matched nothing in {path}"
     if isinstance(group, int):

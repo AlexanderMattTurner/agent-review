@@ -1,10 +1,8 @@
 """A `gh` CLI stub for tests that drive a script's `gh api` calls.
 
-The scripts under test shell out to `gh api <path>`, so the honest seam is the
-CLI itself: put a stub first on PATH and the real command is never reached, with
-no network and no token. The stub answers from a JSON table the test writes, and
-exits non-zero for a path the table does not model — which is what lets a test
-assert the caller's fallback on an API fault.
+Put the stub first on PATH. It answers from a JSON table the test writes, and
+exits non-zero for a path the table does not model, so a test can assert the
+caller's fallback on an API fault.
 """
 
 import json

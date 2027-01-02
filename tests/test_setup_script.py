@@ -1,10 +1,7 @@
-"""setup.sh's mergiraf leg — the adopt-the-template installer's half of the
-merge-driver wiring.
-
-The installer itself is stubbed: the real one downloads a pinned tarball from
-Codeberg, which a unit test must not depend on. What is driven for real is
-setup.sh's decision — whether it calls the installer, where it installs, and
+"""setup.sh's mergiraf leg: whether it calls the installer, where it installs, and
 whether it reports a driver that never got bound.
+
+The installer is stubbed, because the real one downloads a pinned tarball.
 """
 
 import os
@@ -119,10 +116,9 @@ def test_setup_completes_and_warns_when_no_driver_is_bound(
 
 
 def test_a_global_driver_does_not_answer_for_this_checkout(sandbox: Path) -> None:
-    """install-mergiraf.sh binds the driver locally and nowhere else, so the
-    post-condition must read the local scope. mergiraf's own setup docs tell users
-    to register a global one, and it would otherwise silence the warning while
-    merges ran through a binary this run never verified."""
+    """install-mergiraf.sh binds the driver locally, so the post-condition must read
+    the local scope. A global driver, which mergiraf's setup docs recommend, would
+    otherwise silence the warning for a binary this run never verified."""
     (sandbox / "gitconfig-global").write_text(
         '[merge "mergiraf"]\n\tdriver = global-driver\n', encoding="utf-8"
     )

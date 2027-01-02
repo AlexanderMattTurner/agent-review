@@ -1,24 +1,16 @@
 #!/usr/bin/env bash
 # kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
-# Fetch the untrusted PR diff + metadata and run them through the
-# agent-sanitizer (sanitize-pr-input.mjs) BEFORE the review agent sees them.
-# The agent reads only the sanitized files this writes, never the raw
-# `gh pr diff`, so an injection payload hidden in the diff cannot reach it intact.
+# Fetch the untrusted PR diff + metadata and sanitize them BEFORE the review agent sees
+# them. The agent reads only the sanitized files this writes, never the raw `gh pr diff`.
 #
-# Above MAX_DIFF_LINES the diff no longer fits one model context, so this
-# SHARDS it per-file and emits the shard list for parallel reads. No size skips
-# the read. A diff GitHub refuses to serve (over 300 files, or too large) is built
-# from a git fetch of the merge base and the head instead, then routed by size
-# like any other.
-#
-# A READ=delta run covers only the pushes after SINCE. An author outside the
-# repository may start at most MAX_UNTRUSTED_READ_LEGS read legs.
-# ROOT_CAUSE_EVIDENCE=true (optional) also writes $PR_INPUT_DIR/evidence.md.
+# Above MAX_DIFF_LINES the diff no longer fits one model context, so this SHARDS it
+# per-file.
 #
 # Requires: gh authenticated (GH_TOKEN/GH_REPO), node + `pnpm install` done.
 # Env: PR, PR_INPUT_DIR, HEAD_SHA, MAX_UNTRUSTED_READ_LEGS; READ (first|delta,
 # default first), SINCE (the covered head a delta read starts after),
-# REVIEWER_SHA, ELIDE_COMMAND, REVIEW_LABEL and the size bounds below are optional.
+# REVIEWER_SHA, ELIDE_COMMAND, REVIEW_LABEL, ROOT_CAUSE_EVIDENCE (true also writes
+# evidence.md) and the size bounds below are optional.
 # Emits to GITHUB_OUTPUT: diff_lines, sharded, stale, withheld, shards,
 # shard_count (the last two written by shard-pr-diff.py). Writes into
 # $PR_INPUT_DIR: diff.txt/meta.txt, context.txt, coverage.json,
@@ -26,7 +18,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Every `gh` read below retries: one transient 5xx here reds the required gate.
+# Every `gh` read below retries, because one transient 5xx reds the required gate.
 # shellcheck source=.github/reviewer/lib-ci-retry.sh disable=SC1091
 source "$here/lib-ci-retry.sh"
 # shellcheck source=.github/reviewer/lib/review-threads.bash disable=SC1091
@@ -45,12 +37,11 @@ REVIEWER_SHA="${REVIEWER_SHA:-}"
 # The single-context cap: about 13.6 tokens a line, so 12k lines is roughly 163k
 # tokens against a 200k window.
 MAX_DIFF_LINES="${MAX_DIFF_LINES:-12000}"
-# The legs run in parallel, so the review's wall-clock is one leg's read; a
-# smaller shard trades that for a finding likelier to fall across a boundary.
+# The legs run in parallel. A smaller shard is faster, but splits more findings.
 SHARD_MAX_LINES="${SHARD_MAX_LINES:-4000}"
 # GitHub runs at most 256 jobs from one matrix; past that, shards grow instead.
 MAX_SHARDS="${MAX_SHARDS:-256}"
-# Required: review.yaml's input owns the number. A leading zero would read as octal.
+# A leading zero would read as octal.
 MAX_UNTRUSTED_READ_LEGS="${MAX_UNTRUSTED_READ_LEGS:?MAX_UNTRUSTED_READ_LEGS required — review.yaml passes its max-untrusted-read-legs input}"
 [[ "$MAX_UNTRUSTED_READ_LEGS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || {
   echo "max-untrusted-read-legs must be a whole number from 0 to 999 with no leading zero, not '$MAX_UNTRUSTED_READ_LEGS'" >&2
@@ -66,8 +57,7 @@ emit_output() {
   fi
 }
 
-# Materialize the raw diff OUTSIDE the agent-readable input dir, so only the
-# SANITIZED diff.txt ever reaches the reviewer.
+# OUTSIDE the agent-readable input dir, so only the SANITIZED diff reaches the reviewer.
 raw_diff="$(mktemp)"
 gh_err="$(mktemp)"
 meta_pr="$(mktemp)"
@@ -78,23 +68,19 @@ sanitizer_crash="$(mktemp)"
 evidence_raw="$(mktemp)"
 trap 'rm -f "$raw_diff" "$gh_err" "$meta_pr" "$meta_pages" "$meta_raw" "$meta_threads" "$sanitizer_crash" "$evidence_raw"' EXIT
 
-# GitHub refuses `gh pr diff` above 300 CHANGED FILES or for a diff too large to
-# render. That is an ANSWER, not a blip, so it exits 3, which the retry excludes.
+# GitHub refuses a diff above 300 CHANGED FILES or too large to render. That is an ANSWER,
+# not a blip, so it exits 3, which the retry excludes.
 gh_pr_diff_once() {
-  # `--allow-escape-sequences` is safe here: these bytes reach only the
-  # sanitizer below, never a real terminal.
+  # `--allow-escape-sequences` is safe: these bytes reach the sanitizer, never a terminal.
   gh pr diff "$PR" --allow-escape-sequences 2>"$gh_err" && return 0
-  # Echoed per attempt, so a retry that succeeds still logs WHAT GitHub answered.
   cat "$gh_err" >&2
   grep -qiE 'exceeded the maximum number of|too_large' "$gh_err" && return 3
   return 1
 }
 
-# The diff GitHub would not serve, built by git from the merge base and the head.
-# INVARIANT — the PR's commits are DATA here: they land in a scratch bare
-# repository with no work tree, and `--no-ext-diff --no-textconv` keeps any diff
-# driver from running, so nothing the PR wrote is executed. The compare API names
-# the merge base, so this is the same three-dot diff `gh pr diff` serves.
+# INVARIANT — the PR's commits are DATA here: the scratch repository is bare, and
+# `--no-ext-diff --no-textconv` keeps any diff driver from running, so nothing the PR wrote
+# is executed.
 fetch_pr_diff_with_git() {
   local out="$1" base merge_base scratch rc=0
   base="$(retry_stdout gh pr view "$PR" --json baseRefOid --jq .baseRefOid)"
@@ -102,7 +88,7 @@ fetch_pr_diff_with_git() {
     --jq .merge_base_commit.sha)"
   scratch="$(mktemp -d)"
   git init -q --bare "$scratch"
-  # gh is the credential helper, so a private repository fetches with GH_TOKEN.
+  # gh is the credential helper, for a private repository.
   retry git -C "$scratch" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
     fetch -q --no-tags --depth=1 "${GITHUB_SERVER_URL:-https://github.com}/${GH_REPO}.git" \
     "$merge_base" "$HEAD_SHA" || rc=$?
@@ -122,8 +108,7 @@ fetch_whole_pr_diff() {
 
 fetch_whole_pr_diff "$raw_diff"
 
-# The head, re-read AFTER the diff fetch, so a push inside the fetch window is
-# never stamped as covered by a read that never saw it.
+# Re-read AFTER the diff fetch, so a push inside the fetch window is never stamped as covered.
 pr_state="$(retry_stdout gh pr view "$PR" --json headRefOid,baseRefOid)"
 live_head="$(jq -r '.headRefOid // ""' <<<"$pr_state")"
 base_sha="$(jq -r '.baseRefOid // ""' <<<"$pr_state")"
@@ -139,8 +124,8 @@ if [[ "$live_head" != "$HEAD_SHA" ]]; then
 fi
 emit_output "stale=false"
 
-# Printed with workflow commands off: the sanitizer's error can quote the PR's own
-# text, and a `::add-mask::` line in that text must not act on this log.
+# The sanitizer's error can quote the PR's own text, and a `::add-mask::` line in it must not
+# act on this log.
 print_untrusted() {
   local token
   token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
@@ -149,9 +134,8 @@ print_untrusted() {
   echo "::${token}::" >&2
 }
 
-# sanitize_into <diff|metadata> <out> <report> — stdin is the raw text.
-# The sanitizer fails open when the package throws on this input, so a non-zero
-# exit is a broken install: the job goes red with the reason in the log.
+# sanitize_into <diff|metadata> <out> <report> — stdin is the raw text. The sanitizer fails open
+# on input it cannot handle, so a non-zero exit is a broken install.
 sanitize_into() {
   local what="$1" out="$2" report="$3"
   if ! SANITIZER_CRASH_LOG="$sanitizer_crash" node "$here/sanitize-pr-input.mjs" >"$out" 2>"$report"; then
@@ -166,18 +150,16 @@ sanitize_into() {
   fi
 }
 
-# The caller's own elider, run BEFORE the sanitizer, whose cost is per byte.
-# ELIDE_COMMAND is a command LINE in the CALLER's checkout that rewrites the raw
-# diff at `$1` in place; it is never word-split, which would drop its quoting.
+# ELIDE_COMMAND is a command LINE in the CALLER's checkout that rewrites the raw diff at `$1` in
+# place. It is never word-split, which would drop its quoting.
 if [[ -n "${ELIDE_COMMAND:-}" ]]; then
   bash -c "$ELIDE_COMMAND" -- "$raw_diff"
 fi
 
 sanitize_into diff "${PR_INPUT_DIR}/diff.txt" "${PR_INPUT_DIR}/diff.report.txt" <"$raw_diff"
 
-# A delta read narrows the SANITIZED diff to the files the compare API says the
-# pushes after SINCE touched. Only `ahead` licenses that: a rebase answers
-# `diverged`, and 300 files is GitHub's page limit. Both read the WHOLE diff again.
+# Only `ahead` licenses a narrowed read: a rebase answers `diverged`, and 300 files is GitHub's
+# page limit. Both read the WHOLE diff again.
 COVERAGE_SCOPE=whole
 if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
   compare_rc=0
@@ -194,8 +176,7 @@ if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
     jq -r '.files[]? | .filename' <<<"$compare" >"$changed_paths"
     python3 "$here/narrow-diff-to-paths.py" \
       --diff "${PR_INPUT_DIR}/diff.txt" --paths "$changed_paths" --out "$narrowed"
-    # A narrowing that kept no file (a revert) would stamp `since:` over an empty
-    # read and report the pushes as read, so read the whole diff instead.
+    # A narrowing that kept no file (a revert) would report the pushes as read.
     if grep -q '^diff --git ' "$narrowed"; then
       mv "$narrowed" "${PR_INPUT_DIR}/diff.txt"
       COVERAGE_SCOPE="since:${SINCE}"
@@ -209,19 +190,17 @@ if [[ "$READ" == "delta" && -n "$SINCE" ]]; then
   fi
 fi
 
-# The coverage record every later reader trusts, stamped onto the posted review.
 jq -n --arg head "$HEAD_SHA" --arg base "$base_sha" --arg reviewer "$REVIEWER_SHA" \
   --arg read "$READ" --arg scope "$COVERAGE_SCOPE" --arg since "$SINCE" \
   '{head: $head, base: $base, reviewer: $reviewer, read: $read, scope: $scope, since: $since}' \
   >"${PR_INPUT_DIR}/coverage.json"
 
-# The base tree's OTHER mentions of the identifiers this diff changes. The
-# workspace is the trusted default branch, so this needs no sanitizer pass.
+# The workspace is the trusted default branch, so this needs no sanitizer pass.
 python3 "$here/build-review-context.py" \
   --diff "${PR_INPUT_DIR}/diff.txt" --out "${PR_INPUT_DIR}/context.txt" --repo-dir .
 
-# Advisory evidence that quotes PR text, so it takes the sanitizer pass. A builder
-# that dies leaves a file saying so, never a red prepare job.
+# The evidence quotes PR text, so it takes the sanitizer pass. A builder that dies never
+# reds the prepare job.
 if [[ "${ROOT_CAUSE_EVIDENCE:-false}" == true ]]; then
   if ! python3 "$here/build-review-evidence.py" --pr "$PR" --head "$HEAD_SHA" --out "$evidence_raw"; then
     echo "::warning::build-review-evidence.py failed, so every evidence section is not known" >&2
@@ -231,13 +210,12 @@ if [[ "${ROOT_CAUSE_EVIDENCE:-false}" == true ]]; then
   sanitize_into evidence "${PR_INPUT_DIR}/evidence.md" "${PR_INPUT_DIR}/evidence.report.txt" <"$evidence_raw"
 fi
 
-# Counted on the SANITIZED diff, and after the elision, so every downstream
-# budget is spent on lines a review can act on.
+# Counted after sanitizing and eliding, so the budgets cover only lines a review can act on.
 diff_lines="$(wc -l <"${PR_INPUT_DIR}/diff.txt" | tr -d '[:space:]')"
 emit_output "diff_lines=$diff_lines"
 
-# The files API stops at 3000 entries, so `changedFiles` says when the list is
-# short. The payloads go to FILES, not jq's argv, which dies with E2BIG at ~2 MB.
+# The files API stops at 3000 entries, so `changedFiles` says when the list is short. The
+# payloads go to FILES, because jq's argv dies with E2BIG at ~2 MB.
 retry_stdout gh pr view "$PR" --json title,body,author,baseRefName,changedFiles >"$meta_pr"
 retry_stdout gh api --paginate --slurp "repos/{owner}/{repo}/pulls/${PR}/files" >"$meta_pages"
 # The RESOLVED review threads, as untrusted as the body.
@@ -264,24 +242,20 @@ report="${PR_INPUT_DIR}/sanitizer-report.txt"
   fi
 } >"$report"
 
-# An empty report means nothing was neutralized, and the reviewer then says nothing about it.
 if [[ -s "$report" ]]; then
   echo "sanitizer neutralized injection-shaped content; see ${report}" >&2
 fi
 
-# Size routing below happens AFTER sanitization and elision, so the shards are slices of exactly
-# what the reviewer would otherwise read.
 # PROBLEM CLASS — an author outside the repository spending the caller's credentials.
-# INVARIANT — this refusal bounds that spend: past MAX_UNTRUSTED_READ_LEGS, an
-# author GitHub does not name OWNER, MEMBER or COLLABORATOR gets no read until the pull request carries REVIEW_LABEL, which
-# only a person with triage access can add. The gate holds on the withheld read.
+# INVARIANT — past MAX_UNTRUSTED_READ_LEGS, an untrusted author gets no read until the pull
+# request carries REVIEW_LABEL, which only a person with triage access can add.
 withhold_untrusted_fan_out() {
   local legs="$1" facts association
   if ((legs <= MAX_UNTRUSTED_READ_LEGS)); then
     emit_output "withheld=false"
     return 0
   fi
-  # Plain assignments, so a failed read stops the run rather than reading as trusted.
+  # A plain assignment, so a failed read stops the run.
   facts="$(pr_author_facts "$GH_REPO" "$PR")"
   association="$(jq -r '.association' <<<"$facts")"
   if jq -e --arg label "$REVIEW_LABEL" '.trusted or any(.labels[]; . == $label)' <<<"$facts" >/dev/null; then
@@ -308,7 +282,6 @@ python3 "$here/shard-pr-diff.py" \
 
 emit_output "sharded=true"
 echo "diff ${diff_lines} lines exceeds MAX_DIFF_LINES=${MAX_DIFF_LINES}; sharded for a fan-out review" >&2
-# A plain assignment, so an unreadable manifest stops the run here instead of
-# counting as zero legs, which no cap would withhold.
+# A plain assignment, so an unreadable manifest stops the run instead of counting as zero legs.
 legs="$(jq -e '.shards | length' "${PR_INPUT_DIR}/shards/manifest.json")"
 withhold_untrusted_fan_out "$legs"

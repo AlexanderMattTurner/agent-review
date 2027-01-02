@@ -370,9 +370,8 @@ def test_only_the_newest_run_of_each_check_decides_readiness(
     tmp_path: Path, rollup: list[dict], ready: bool
 ) -> None:
     """A run that a later run of the same workflow cancelled stays in the rollup.
-    Read as a red, it held a green pull request back forever; GitHub's merge box
-    reads only the newest run, and so does this. A same-named job of ANOTHER
-    workflow, or of no workflow at all (another app's check), is a different
+    Like GitHub's merge box, the script reads only the newest run. A same-named job
+    of ANOTHER workflow, or of no workflow (another app's check), is a different
     check, so its red still holds the read back."""
     _, calls = dispatch(tmp_path, reviews=[_review(COVERED)], rollup=rollup)
     assert len(_dispatched(calls)) == (1 if ready else 0), calls
@@ -519,15 +518,10 @@ def _posted_reviews(calls: list[str]) -> list[str]:
 
 
 def test_giving_up_on_a_dying_read_spends_the_budget_out_loud(tmp_path: Path) -> None:
-    """The deadlock, closed. The merge gate holds while the live head is past the
-    covered one AND the accumulated budget still has room. A crashed read posts
-    no review, so it advances no coverage and spends no budget, and the bound
-    above then stops the retries — leaving the pull request unmergeable with
-    nothing red to fix. So the give-up spends the budget itself.
-
-    The stamp keeps the OLD covered head on purpose: nothing read the new one, so
-    the gate must say the later pushes went unread rather than claim it read
-    them."""
+    """A crashed read posts no review, so it advances no coverage and spends no
+    budget, and the merge gate would hold forever once retries stop. So the
+    give-up spends the budget itself. The stamp keeps the OLD covered head, because
+    nothing read the new one."""
     _, calls = dispatch(
         tmp_path, reviews=[_review(COVERED)], runs=[_failed_run(), _failed_run()]
     )

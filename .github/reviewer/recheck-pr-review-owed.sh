@@ -2,19 +2,16 @@
 # kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Re-ask, from inside the prepare job's per-PR concurrency group, whether this PR
 # still owes the read decide asked for; emits skip=true/false to GITHUB_OUTPUT.
-# READ_KIND picks the budget: `first` (max-reviews-per-pr) or `delta`
-# (max-delta-reviews-per-pr). The concurrency group serializes prepare JOBS only: read and post
-# run after prepare releases it, so a submitted-reviews read alone still races them. An earlier run with a live read or post job on this
-# PR also counts as a read being spent. Fails toward REVIEWING: an exhausted query
-# emits skip=false.
+# The group serializes prepare JOBS only, so an earlier run with a live read or post job
+# also counts as a read being spent. Fails toward REVIEWING: an exhausted query emits
+# skip=false.
 #
-# CALLER CONTRACT — review.yaml runs this ONLY on decide's budget arm. This script
-# judges the BUDGET alone, so on the `[opus-review]` or label arm it would cancel
-# the very reads meant to fire whatever the count says.
+# CALLER CONTRACT — review.yaml runs this ONLY on decide's budget arm. On the
+# `[opus-review]` or label arm it would cancel reads that ignore the count.
 #
 # Env: GH_TOKEN, REPO, PR, GITHUB_RUN_ID, GITHUB_WORKFLOW_REF,
 #      MAX_REVIEWS_PER_PR, MAX_DELTA_REVIEWS_PER_PR; READS_MARKED_FROM and
-#      READ_KIND (default `first`) are optional.
+#      READ_KIND (`first` by default, or `delta`) are optional.
 set -euo pipefail
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,8 +48,7 @@ reviews_rc=0
 count=0
 spent=""
 if [[ "$READ_KIND" == "delta" ]]; then
-  # The accumulated reads are the ones `real_reviewer_reviews` filters OUT, so the
-  # delta arm counts them off the unfiltered walk through their own stamp.
+  # `real_reviewer_reviews` filters the accumulated reads OUT.
   spent="$(reviewer_reviews_ndjson "${REPO%%/*}" "${REPO##*/}" "$PR" 2>/dev/null)" || reviews_rc=$?
   [[ "$reviews_rc" -ne 0 ]] || count="$(delta_reviews_count <<<"$spent")" || reviews_rc=$?
 else
@@ -68,10 +64,8 @@ if [[ "$count" -ge "$BUDGET" ]]; then
   exit 0
 fi
 
-# Older runs of this workflow whose read and post jobs may still be generating a
-# review. Only runs OLDER than this one count: a newer run is waiting on this one. "Not
-# completed" includes `queued`. A dispatched delta read has no
-# `pull_requests` entry, so that arm attributes runs by the caller's `run-name`.
+# Only runs OLDER than this one count: a newer run is waiting on this one. A dispatched
+# delta read has no `pull_requests` entry, so that arm matches the caller's `run-name`.
 runs_rc=0
 if [[ "$READ_KIND" == "delta" ]]; then
   runs_event="workflow_dispatch"
@@ -97,10 +91,9 @@ if [[ "$runs_rc" -ne 0 ]]; then
   exit 0
 fi
 
-# A run is the read in flight while any of its read legs is live, or while its
-# post job is live AFTER a leg delivered; anything else counted would latch the
-# head unreviewed. INVARIANT: matched with contains/endswith, never a prefix: the
-# runs API names jobs "<caller job> / <job name>" plus a matrix value.
+# A post job counts only AFTER a leg delivered, or the head stays unreviewed. INVARIANT:
+# never match a prefix, because the runs API names jobs "<caller job> / <job name>" plus a
+# matrix value.
 _review_live() {
   local jobs_rc=0 live
   live="$(

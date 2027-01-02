@@ -1,9 +1,7 @@
 """Behavioral tests for the pure CI failure-rate aggregator (build_report).
 
-These drive `.github/scripts/ci-failure-rates.py`'s pure function with synthetic
-job records and assert the EXACT Markdown output — counts, percentages, sort
-order, and the documented cancelled/skipped exclusion rule. No network: the
-aggregator never fetches, so every case is deterministic and mutation-friendly.
+These drive `.github/scripts/ci-failure-rates.py` with synthetic job records and
+assert the EXACT Markdown output. No test uses the network.
 """
 
 import importlib.util
@@ -38,12 +36,9 @@ def _rec(name, conclusion):
 class _FakeApi:
     """A url->dict stand-in for the injected getter, backed by synthetic runs/jobs.
 
-    RUNS is the full main history (most-recent first, each ``{id, created_at}``,
-    created_at descending); JOBS maps run id -> its job list. The listing endpoint
-    faithfully models GitHub's two ceilings: ``per_page``/``page`` slicing, the
-    hard 1000-result cap (page > API_MAX_PAGE returns empty), and the
-    ``created:<=<ts>`` upper-bound filter the reporter slides to page past that
-    cap. Every URL is recorded so tests can assert the call pattern.
+    RUNS is the full main history, newest first; JOBS maps run id -> its job list.
+    The listing models GitHub's `per_page`/`page` slicing, its hard 1000-result cap
+    (page > API_MAX_PAGE returns empty), and the `created:<=<ts>` upper bound.
     """
 
     def __init__(self, runs, jobs):
@@ -270,10 +265,8 @@ def test_fetch_pages_the_listing_beyond_one_page():
 
 
 def test_fetch_pages_a_run_with_more_than_one_page_of_jobs():
-    # A single run whose jobs endpoint is itself paged (150 jobs > PER_PAGE): page
-    # 1 returns exactly PER_PAGE jobs with total_count=150, page 2 the remaining
-    # 50 with the same total_count. fetch_job_records must return ALL 150 job
-    # records for the run — the old single-page fetch truncated at 100.
+    # One run whose jobs endpoint is itself paged (150 jobs > PER_PAGE): page 1
+    # returns PER_PAGE jobs with total_count=150, page 2 the remaining 50.
     total = PER_PAGE + 50
     all_jobs = [_rec(f"job{i}", "success") for i in range(total)]
 
@@ -284,9 +277,8 @@ def test_fetch_pages_a_run_with_more_than_one_page_of_jobs():
         if "/actions/runs?" in url:  # one short listing page: a single run, id 0
             return {"workflow_runs": _runs(1)}
         assert "/actions/runs/0/jobs?" in url, url
-        # Tolerate a missing page param (page 1) so the OLD single-page code — which
-        # never asks for page 2 — fails on the len==total assertion below (a real
-        # truncation red), not on a URL-shape KeyError.
+        # Tolerate a missing page param, so code that never asks for page 2 fails
+        # on the len==total assertion below, not on a KeyError.
         page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
         start = (page - 1) * PER_PAGE
         return {"jobs": all_jobs[start : start + PER_PAGE], "total_count": total}
@@ -385,11 +377,9 @@ def test_fetch_dedupes_the_window_boundary_run():
 
 
 def test_fetch_counts_a_startup_failure_run_under_its_workflow_name():
-    # A run that dies before any job starts lists no jobs, so a job-name-only
-    # aggregation drops it and the workflow reads as zero failures. The run's own
-    # `startup_failure` conclusion must be counted, under a key suffixed to keep
-    # it off the job-name rows a successful run of the same workflow feeds, and
-    # its (necessarily empty) jobs endpoint must not be fetched at all.
+    # A run that dies before any job starts lists no jobs, so its own
+    # `startup_failure` conclusion must be counted. The key carries a suffix to
+    # keep it off the job-name rows, and its empty jobs endpoint is not fetched.
     runs = [
         {"id": 0, "created_at": "0002", "name": "Lint", "conclusion": "success"},
         {
@@ -421,10 +411,8 @@ def test_fetch_counts_a_startup_failure_run_under_its_workflow_name():
 
 
 def test_startup_failure_gets_its_own_row_beside_the_job_rows():
-    # End-to-end through the aggregator: the startup_failure record is both a run
-    # and a failure, and it sits on its own row — the workflow's successful runs
-    # report under their JOB names, so folding the two together would claim a
-    # denominator the startup key never sees.
+    # The startup_failure record is both a run and a failure, and it sits on its
+    # own row: the workflow's successful runs report under their JOB names.
     records = [
         _rec("Hook lifecycle (workflow startup)", "startup_failure"),
         _rec("hook-lifecycle", "success"),
@@ -631,9 +619,8 @@ def test_get_json_retry_raises_urlerror_when_exhausted(monkeypatch):
 
 
 def test_fetch_window_exactly_fills_to_max_runs_at_cap():
-    # max_runs == the 1000-result cap with deeper history: window 1 fills all 1000
-    # AT the cap, and len(ids) reaches max_runs, so the outer WHILE condition (not
-    # an inner break) ends the sweep — the loop-condition exit past a full window.
+    # max_runs == the 1000-result cap with deeper history: window 1 fills all 1000,
+    # so the outer WHILE condition ends the sweep, not an inner break.
     n = 1100
     api = _FakeApi(runs=_runs(n), jobs={i: [_rec("job", "success")] for i in range(n)})
     records = fetch_job_records(

@@ -1,22 +1,13 @@
-// Filter untrusted PR text through the agent-sanitizer before it reaches
-// the review agent. Reads UTF-8 on stdin, writes the sanitized text on stdout,
-// and writes a human-readable report of everything it neutralized on stderr
-// (empty when the input was clean).
+// Filter untrusted PR text through the agent-sanitizer before it reaches the review agent.
+// The report on stderr is empty when the input was clean.
 //
-// Layer 1 only (`html: false`): strips payload-capable invisible/format (Cf)
-// characters and ANSI/SGR escapes and normalizes lone UTF-16 surrogates — the
-// injection vectors — while leaving the visible bytes untouched, so the diff
-// stays byte-faithful and reviewable. Running the HTML layer would splice out
-// legitimate HTML/markdown in the changed files and corrupt the review, so the
-// exfil-URL scan is run separately and NON-destructively: suspicious URLs are
-// reported, never removed.
+// Layer 1 only (`html: false`): the HTML layer would splice legitimate markup out of the
+// changed files. So the exfil-URL scan only reports suspicious URLs.
 //
-// A throw from the package on this input fails OPEN, so a sanitizer bug never stops
-// the review: a sanitize throw passes the text through UNSANITIZED, and an exfil
-// scan throw skips the URL check. The report names each failure by error class
-// only, because a message can quote the input and the report reaches the model.
-// The stacks go to the file SANITIZER_CRASH_LOG names, for the job log. A non-zero
-// exit is a broken install.
+// A throw from the package fails OPEN: the text passes through UNSANITIZED, or the URL check is
+// skipped. The report names each failure by error class only, because a message can quote the
+// input and the report reaches the model. The stacks go to the file SANITIZER_CRASH_LOG names.
+// A non-zero exit is a broken install.
 //
 // Usage: node sanitize-pr-input.mjs < raw.txt > cleaned.txt 2> report.txt
 import { appendFileSync } from "node:fs";
