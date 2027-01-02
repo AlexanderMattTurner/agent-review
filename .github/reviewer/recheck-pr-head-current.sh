@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# A review job's last look before the paid model read: is the head this run
-# was dispatched for still the PR's live head? Emits stale=true/false to
-# GITHUB_OUTPUT. The owed-review re-check runs before the ~25s environment
-# setup, so a push landing inside that window still buys a whole-diff read of a
-# superseded head; this check closes the window from the other side, as close
-# to the model call as the job can ask. A moved head means GitHub fired a
-# synchronize run for the new head, and that run — queued behind this job's
-# per-PR concurrency group — owns the read; if it never arrives, the findings
-# gate stays red on the new head, the same fail-closed-and-visible outcome the
-# review job's concurrency comment already accepts. Fails toward REVIEWING: an
-# unanswerable query emits stale=false — losing a read the PR still owes is worse
-# than one duplicate.
+# A review job's last look before the paid model read: is the head this run was
+# dispatched for still the PR's live head? Emits stale=true/false to GITHUB_OUTPUT.
+# A moved head has its own synchronize run, which owns the read.
+#
+# Fails toward REVIEWING: an unanswerable query emits stale=false, because a lost read
+# is worse than one duplicate.
 #
 # Env: GH_TOKEN, REPO, PR, EVENT_HEAD_SHA.
 set -euo pipefail
@@ -29,9 +23,7 @@ emit() {
 }
 
 live_rc=0
-# `gh pr view`, not `gh api repos/...`: the porcelain resolves it over GraphQL,
-# whose points are budgeted apart from the REST requests every gate on a push
-# already spends. Same answer, a bucket that is not the exhausted one.
+# `gh pr view` uses GraphQL, whose budget is apart from the REST one.
 live="$(retry_stdout gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)" || live_rc=$?
 if [[ "$live_rc" -ne 0 ]]; then
   emit false "could not read $REPO#$PR's live head (exhausted the retry ladder, rc=$live_rc) — reviewing rather than risking a read the PR still owes"

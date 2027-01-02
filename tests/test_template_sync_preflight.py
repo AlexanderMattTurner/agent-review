@@ -1,16 +1,11 @@
 """A repository must never sync itself from a copy of itself.
 
-The template ships `template-sync.yaml` to its consumers, so the workflow also
-runs in the template repo — where there is no upstream to import from. Left
-unguarded that is not a harmless no-op: pointed at a fork of itself (what a
-stale `TEMPLATE_SYNC_ORG` variable produces), the sync rewrites the source of
-truth from a drifted copy and opens a pull request saying so, which is exactly
-what happened on PR #430.
+The template ships `template-sync.yaml`, so the workflow also runs in the template
+repo. Pointed at a fork of itself (a stale `TEMPLATE_SYNC_ORG` variable), the sync
+would rewrite the source of truth from a drifted copy.
 
-Both directions are tested, because the guard has two failure modes and only one
-of them is visible: refusing a legitimate downstream sync stops every consumer
-from receiving updates, and it stops them silently — the workflow is a cron with
-no pull request to notice.
+Both directions are tested: refusing a legitimate downstream sync stops a consumer's
+updates silently, because the workflow is a cron with no pull request to notice.
 """
 
 import subprocess

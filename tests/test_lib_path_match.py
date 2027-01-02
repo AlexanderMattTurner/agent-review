@@ -1,14 +1,11 @@
 """Behavioral tests for .github/scripts/lib-path-match.sh.
 
-Every helper here answers one question for a path gate: did anything watched
-change? A gate that reads a TOOL FAILURE as "no" skips its expensive job, and the
-job's always() reporter greens the skip — a required check that verified nothing.
-So each helper must fail OPEN (report the widest match) on anything except a
-clean "grep looked and found no line".
+A path gate that reads a TOOL FAILURE as "nothing watched changed" skips its job,
+and the always() reporter greens the skip. So each helper must fail OPEN (report
+the widest match) on anything except a clean "no line matched".
 
-The cases below drive the helpers through real bash, with a stub `grep` on PATH
-for the failure arms, because grep's exit 2 is not reachable from a well-formed
-call.
+A stub `grep` drives the failure arms, because a well-formed call cannot reach
+grep's exit 2.
 """
 
 import os
@@ -116,10 +113,8 @@ def test_matching_members_fails_open_on_a_blank_only_list() -> None:
 
 
 def test_the_replaced_idiom_would_have_matched_nothing() -> None:
-    """Non-vacuity for the two arms above: the inline `grep -xFf … || true` these
-    helpers replace answers "nothing matched" for BOTH an empty list and a failed
-    grep — the false green, reproduced here against real grep so the assertions
-    above pin a behavior change rather than a restatement."""
+    """The pair for the two arms above: an inline `grep -xFf … || true` answers
+    "nothing matched" for an empty list, which is the false green."""
     status, out = _bash(
         'grep -xFf <(printf \'%s\\n\' "$1") <<<"$2" || true', "\n\n", CHANGED
     )

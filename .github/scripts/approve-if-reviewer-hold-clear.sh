@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
 # Approve the PR when the automated reviewer's hold is fully cleared, so the
-# APPROVE supersedes the hold and satisfies a review-required ruleset. It reads
-# the CURRENT state alone, so claude-reviewer-hold-clear.yaml's sweep can run it.
-#
-# Approves ONLY when the reviewer's LATEST review is a live hold (CHANGES_REQUESTED
-# or COMMENTED), no reviewer thread still holds (REVIEW_THREAD_CLEARED), that hold
-# opened at least one thread, and one of those is REVIEW_THREAD_SETTLED.
+# APPROVE supersedes the hold and satisfies a review-required ruleset.
 #
 # Env: the GH_TOKEN_* ladder rungs (see lib/github-token-ladder.bash), GH_REPO
 # (owner/name), PR; REVIEWER_LOGIN optional.
@@ -18,8 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/github-token-ladder.bash disable=SC1091
 source "$SCRIPT_DIR/lib/github-token-ladder.bash"
 
-# Pick a credential with quota before the first call. Red only once EVERY rung
-# is spent: nothing left anywhere is a blocker a human has to clear.
+# Red only once EVERY rung is spent, which is a blocker a human has to clear.
 GH_TOKEN="$(github_token_with_quota)" || {
   echo "every configured GitHub credential is out of API quota; cannot read this PR's review state, so the reviewer's hold is left in place. Re-run once quota resets, or provision another TEMPLATE_SYNC_TOKEN." >&2
   exit 1
@@ -64,8 +58,7 @@ if [[ "$latest_state" != "CHANGES_REQUESTED" && "$latest_state" != "COMMENTED" ]
   exit 0
 fi
 
-# HOLD_SINCE names the hold this run may clear. CYCLE_START, the review before it,
-# scopes the thread counts below to that hold's cycle; jq reads it from env.
+# HOLD_SINCE names the hold this run may clear. CYCLE_START is the review before it.
 HOLD_SINCE="$(jq -r '.submittedAt // ""' <<<"$latest_review")"
 CYCLE_START="$(jq -r '.cycleStart // ""' <<<"$latest_review")"
 export CYCLE_START
@@ -74,11 +67,10 @@ if [[ -z "$HOLD_SINCE" || "$HOLD_SINCE" == "null" ]]; then
   exit 1
 fi
 
-# A thread belongs to the current hold when the review that opened its root
-# comment came AFTER the previous real review. The hold itself is the wrong
-# boundary: the degraded path posts its finding comments before its review. The root
-# comment's createdAt is no boundary either: a comment drafted into a pending review is
-# created BEFORE that review is submitted.
+# A thread belongs to the current hold when its review came AFTER the previous real
+# review. The hold itself is the wrong boundary: the degraded path posts its finding
+# comments first. A comment's createdAt is no boundary either: a draft comment predates
+# its review.
 thread_in_hold='((.comments.nodes[0].pullRequestReview.submittedAt // "") > env.CYCLE_START)'
 
 # `unresolved` spans the whole PR; the other two are scoped to this hold.
@@ -100,15 +92,13 @@ if [[ "${unresolved:-0}" -ne 0 ]]; then
   exit 0
 fi
 
-# INVARIANT — an approval needs a settled thread FROM THIS HOLD to rest on. A
-# thread-less hold clears on the reviewer's own re-review instead.
+# INVARIANT — an approval needs a settled thread FROM THIS HOLD to rest on.
 if [[ "${in_hold:-0}" -eq 0 ]]; then
   echo "the reviewer's latest hold (${latest_state} at ${HOLD_SINCE}) opened no thread, so no resolution signal exists; a thread-less hold clears on the reviewer's own re-review" >&2
   exit 0
 fi
 
-# INVARIANT — this refusal is what keeps a silent Resolve click from clearing the
-# hold: a thread settles only with a written reply.
+# INVARIANT — this refusal keeps a silent Resolve click from clearing the hold.
 if [[ "${settled_in_hold:-0}" -eq 0 ]]; then
   echo "no thread from the reviewer's latest hold on PR #${PR} was both resolved and replied to; the hold stays until somebody replies with a verdict and resolves one, or the reviewer re-reviews" >&2
   exit 0
@@ -116,10 +106,8 @@ fi
 
 cleared_by="every review conversation from the automated reviewer has been resolved, and one that its latest hold opened carries a written reply"
 
-# Dismiss the REVIEWER'S OWN stale CHANGES_REQUESTED, the fallback when the
-# approval was structurally refused. Dismissal needs write access, not another
-# actor, so it works for GITHUB_TOKEN too. Filtering on the reviewer's login
-# keeps a HUMAN's CHANGES_REQUESTED out, and a re-run finds nothing to dismiss.
+# Dismiss the REVIEWER'S OWN stale CHANGES_REQUESTED, which needs only write access.
+# Filtering on the reviewer's login keeps a HUMAN's CHANGES_REQUESTED out.
 dismiss_stale_hold() {
   local reason="$1" review_id dismiss_err
   # The most recent CHANGES_REQUESTED, NOT the latest review: a later COMMENTED
@@ -146,10 +134,9 @@ dismiss_stale_hold() {
   fi
   echo "dismissed the reviewer's stale CHANGES_REQUESTED (review ${review_id}) — ${reason}" >&2
 }
-# Two refusals are STRUCTURAL, so failing on them would red every cleared PR
-# forever: GitHub bars an Actions token from approving, and refuses an approval
-# of a PR the token's own actor authored. Stand down LOUDLY on both; any OTHER
-# failure exits non-zero.
+# Two refusals are STRUCTURAL: GitHub bars an Actions token from approving, and refuses an
+# approval of a PR the token's own actor authored. Failing on them would red every cleared
+# PR forever. Any OTHER failure exits non-zero.
 approve_err=""
 if ! approve_err="$(gh pr review "$PR" --repo "$GH_REPO" --approve --body \
   "Automated approval: ${cleared_by}, so this satisfies the review-required ruleset. Re-request review if a human should take a closer look." 2>&1)"; then

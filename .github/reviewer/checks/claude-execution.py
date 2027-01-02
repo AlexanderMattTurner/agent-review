@@ -6,7 +6,7 @@ A green claude-code-action step is not proof Claude ran.
 Every caller runs this as `/usr/bin/python3`: claude-code-action prepends
 `/usr/bin` to the runner's PATH, so a bare `python3` depends on step order.
 
-No repo-specific dependencies. Parameterized by environment:
+Environment:
   CONTEXT        label for the messages (default "Claude run")
   EXECUTION_FILE path to the claude-code-action execution log (required)
   GITHUB_OUTPUT  optional; when set, `permission_denials=<n>`,
@@ -14,13 +14,9 @@ No repo-specific dependencies. Parameterized by environment:
                  `permission_denials_by_file=<json object|null>`,
                  and `execution_reached_model=<true|false>` are appended
 
-The gate also BILLS the log to METRICS.md's Claude-usage ledger, through the
-sibling `record-claude-usage.py`.
-
 execution_reached_model is `false` ONLY where the log PROVES no inference was
-billed (a failure before the first API call, or an API-side outage), `true`
-everywhere else: the consumer reads `false` as a grant to retry, and a wrong
-retry re-spends a paid model window.
+billed. The consumer reads `false` as a grant to retry, and a wrong retry
+spends a second paid run.
 """
 
 import contextlib
@@ -32,14 +28,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
 
-# One decoded object of the execution log — a result event, or one of its shard
-# entries. The log is claude-code-action's own output and its key set differs by
-# CLI version and by failure mode, so it is a JSON object rather than a fixed record.
+# One decoded object of the execution log. Its keys differ by CLI version and by
+# failure mode, so it is not a fixed record.
 JsonObject = dict[str, Any]
 
-# A cost is read as a Decimal so the text this gate prints is the text the log
-# carried. A float would re-render `0.10` as `0.1`, and the operator checking the
-# verdict would be reading a number the log does not contain.
+# A cost is a Decimal, because a float would print the log's `0.10` as `0.1`.
 _NUMBER = (int, Decimal)
 
 
@@ -59,14 +52,12 @@ def alt(value: Any, default: Any) -> Any:
 
 
 def is_zero(value: Any) -> bool:
-    """Whether a JSON value equals the number 0. `false` does not: it orders
-    outside the numbers, and reading it as a zero cost would report a billed run
-    as one that never reached the model."""
+    """Whether a JSON value equals the number 0. `false` does not: reading it as a
+    zero cost would report a billed run as unbilled."""
     return not isinstance(value, bool) and value == 0
 
 
 def compact(value) -> str:
-    """One line of JSON, in the spelling a `$GITHUB_OUTPUT` value must keep."""
     return json.dumps(value, separators=(",", ":"))
 
 
@@ -80,28 +71,19 @@ def emit(name: str, value: str) -> None:
 
 
 def publish(reached: str) -> None:
-    """Publish whether the log proves any inference was billed."""
     emit("execution_reached_model", reached)
 
 
 def bill(execution_file: str) -> None:
     """Add this attempt's spend to the run's Claude-usage ledger, best effort.
 
-    Billing rides on THIS gate because every Claude invocation in the tree is
-    followed by one, which is the same `EXECUTION_FILE` pattern the chart derives
-    its surfaces from — so a new Claude surface is measured with no second list to
-    keep in step. A subprocess rather than an import keeps this file's promise of
-    no repo-specific dependencies. It never raises: a missing metric point costs
-    less than a security-triage run reddened by its own bookkeeping.
-    """
+    A subprocess keeps this file free of repo-specific imports. It never raises:
+    its bookkeeping must not fail a run whose Claude work succeeded."""
     recorder = Path(__file__).resolve().parent.parent / "record-claude-usage.py"
-    # No RUNNER_TEMP means no run to bill — a local invocation or a test, where
-    # the ledger does not exist and the gate's own output must not change.
+    # No RUNNER_TEMP means a local invocation or a test, which has no run to bill.
     if not os.environ.get("RUNNER_TEMP") or not recorder.is_file():
         return
-    # `check=False` only covers a non-zero exit. A recorder that hangs on a full
-    # RUNNER_TEMP raises TimeoutExpired, and one that cannot be spawned raises
-    # OSError — both would redden a gate whose Claude work succeeded.
+    # `check=False` covers only a non-zero exit, not a hang or a failed spawn.
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
             [sys.executable, str(recorder), execution_file], check=False, timeout=60
@@ -109,8 +91,7 @@ def bill(execution_file: str) -> None:
 
 
 def fail(message: str) -> NoReturn:
-    """Report a red verdict and stop. Callers read stderr, so the annotation goes
-    there and nowhere else."""
+    """Report a red verdict on stderr, which callers read, and stop."""
     print(message, file=sys.stderr)
     sys.exit(1)
 
@@ -139,26 +120,16 @@ def load_result(path: Path, context: str) -> Any:
 def report_api_refusal(result: JsonObject, context: str, api_status: str) -> NoReturn:
     """Report an is_error result whose log NAMES the API status, and stop.
 
-    The status and the provider's own text say which side failed, so this reports
-    them instead of the candidate list below. This branch is what keeps a spent
-    usage allowance from being reported as a possible credential misconfiguration
-    — the two produce the same zero-cost shape, and only this field separates them.
-    """
-    # A refusal bills nothing, so a log that also reports a zero cost proves the
-    # model was never reached; one that reports a cost, or none at all, does not,
-    # and the consumer uses `false` to grant a retry that re-spends a paid window.
+    Only this field separates a spent usage allowance from a bad credential: both
+    produce a zero cost."""
+    # Only a stated zero cost proves that the model was never reached.
     reached = "false" if is_zero(result.get("total_cost_usd")) else "true"
     publish(reached)
-    # Provider text comes from a run over untrusted PR-head content and lands in a
-    # one-line workflow command. Flattening the newlines is what stops an embedded
-    # `::stop-commands::` line from being EXECUTED by the runner instead of
-    # printed; the cap keeps a multi-KB result from flooding the step log.
+    # Provider text comes from a run over untrusted PR-head content. Flattening the
+    # newlines stops the runner from EXECUTING an embedded `::stop-commands::` line.
     message = alt(alt(result.get("error_text"), result.get("result")), None)
-    # The trailing space is the message's own byte. The render of a value ends in
-    # a newline, the flattening turns that newline into a space, and the cap
-    # applies after — so a text at the cap still keeps 2048 of its own characters.
-    # An EMPTY text keeps the space too, because the render still emitted a line;
-    # only an ABSENT one — both keys missing, null or false — reads as no message.
+    # The render ends in a newline, which flattens to the trailing space. An EMPTY
+    # text keeps that space; only an ABSENT one reads as no message.
     if message is None:
         error_text = "no message"
     else:
@@ -179,11 +150,9 @@ def report_api_refusal(result: JsonObject, context: str, api_status: str) -> NoR
 
 
 def classify_error(result: JsonObject, context: str) -> None:
-    """Report an is_error result and stop. Every arm names what the log can and
-    cannot prove, because each candidate calls for a different repair."""
+    """Report an is_error result and stop."""
     if "timed_out_after_seconds" in result:
-        # The caller killed the run at its wall clock. It may have billed, so the
-        # log proves nothing about cost, and no credential is implicated.
+        # A run killed at its wall clock may have billed.
         publish("true")
         fail(
             f"::error::{context} hit its wall clock after "
@@ -195,8 +164,6 @@ def classify_error(result: JsonObject, context: str) -> None:
     if api_status:
         report_api_refusal(result, context, api_status)
     if "total_cost_usd" not in result:
-        # The classification hinges on total_cost_usd; when the field is absent
-        # the log cannot prove either way, so say exactly that.
         publish("true")
         fail(
             f"::error::{context} ended in error and its result carries no "
@@ -205,11 +172,9 @@ def classify_error(result: JsonObject, context: str) -> None:
         )
     cost_value = result["total_cost_usd"]
     if is_zero(cost_value):
-        # Zero billed inference means the model was never invoked. That is ALL it
-        # proves. Everything upstream of the first API call produces this same
-        # shape, so the message enumerates rather than asserting a cause — a
-        # message naming only the credential sends the reader to rotate a token
-        # that works, and the setup failure it hides survives every retry.
+        # A zero cost proves only that the model was never invoked. The message lists
+        # the candidates, because a wrong cause sends the reader to rotate a token
+        # that works.
         publish("false")
         fail(
             f"::error::{context} errored with ZERO billed inference — the model was "
@@ -228,11 +193,9 @@ def classify_error(result: JsonObject, context: str) -> None:
     cost = raw(cost_value)
     turns = raw(alt(result.get("num_turns"), 0))
     publish("true")
-    # Under a cent across at most one turn the log cannot say WHICH failure this was, and naming
-    # that ambiguity is this branch's whole job. A cent is where the ambiguity ends: it buys
-    # roughly 10k Haiku input tokens (about 3k Sonnet), far past the overhead a rejection can
-    # bill, so past it the model provably did substantive work. The number test keeps a null
-    # cost out — JSON null orders below every number and would read as a quota candidate.
+    # Under a cent across at most one turn, the log cannot say WHICH failure this was. A cent
+    # buys about 10k Haiku input tokens, far past what a rejection can bill. The number test
+    # keeps a null cost out.
     numeric = isinstance(cost_value, _NUMBER) and not isinstance(cost_value, bool)
     if (
         numeric
@@ -262,12 +225,8 @@ def classify_error(result: JsonObject, context: str) -> None:
 
 
 def denial_count(result: JsonObject) -> Any:
-    """How many permission denials the run recorded.
-
-    claude-code-action reports a count; the raw CLI reports only the denials
-    themselves — so fall back to their length rather than reading a log that lists
-    denials as having had none.
-    """
+    """How many permission denials the run recorded. The raw CLI reports no count,
+    only the denials themselves."""
     return alt(
         result.get("permission_denials_count"),
         len(alt(result.get("permission_denials"), [])),
@@ -276,10 +235,7 @@ def denial_count(result: JsonObject) -> Any:
 
 def denied_tools(result: JsonObject) -> list[Any] | None:
     """The tool names behind those denials, or None when the log carries only a count.
-
-    The names travel with the count because a count alone cannot say whether the
-    resolver's WRITE path was closed (a denied Edit or Write) or merely a probe it
-    never needed (a denied Bash or TodoWrite)."""
+    They show whether the run lost its WRITE path or only a probe."""
     if "permission_denied_tools" in result:
         return result["permission_denied_tools"]
     if "permission_denials" in result:
@@ -293,24 +249,16 @@ def denied_tools(result: JsonObject) -> list[Any] | None:
 
 
 def denials_by_file(result: JsonObject) -> dict[str, list[Any]] | None:
-    """Which FILE's shard each denial belongs to, or None when the log cannot support the attribution.
+    """Which FILE's shard each denial belongs to, or None when the log cannot say.
 
-    `denied_tools` is a set over the whole run, so on a fan-out it cannot say whether
-    the denied shard is the one that left conflict markers behind: three shards can
-    resolve their files while a fourth is denied, and the union reads identically to a
-    run whose write path was closed outright. The consumer joins this map against the
-    files that still carry markers, and the edit-tool vocabulary stays with that
-    consumer, so this script keeps no repo-specific knowledge. None covers BOTH
-    unknowable cases — a log with no `shards`, and a fan-out where any shard could not
-    name its own denied tools — because a partial map would read downstream as a
-    complete one, which is the over-claim this whole check exists to remove."""
+    `denied_tools` is a set over the whole run, so it cannot name the denied shard.
+    One shard without its own tool names makes the whole map None, because a
+    partial map would read downstream as a complete one."""
     shards = result.get("shards")
     if not isinstance(shards, list) or not shards:
         return None
-    # `.get`, not a subscript: a shard that omits either key is exactly the
-    # "cannot support the attribution" case this returns None for, so reading it
-    # must produce that verdict rather than a KeyError — which would abort
-    # report_success midway and leave two of its three outputs published.
+    # `.get`, not a subscript: a KeyError here would leave only two of
+    # report_success's three outputs published.
     if not all(
         isinstance(shard, dict)
         and isinstance(shard.get("file"), str)
@@ -355,10 +303,8 @@ def main() -> None:
         or not os.path.exists(execution_file)
         or os.path.getsize(execution_file) == 0
     ):
-        # No log means the action gave up BEFORE invoking Claude, so nothing in the log can name the
-        # cause — the message enumerates the candidates instead of asserting one. The actor gate
-        # leads because it is the one a reader would not guess from "no execution log":
-        # claude-code-action refuses a disallowed actor up front and writes no log at all.
+        # No log means the action stopped BEFORE invoking Claude. The actor gate leads
+        # the list, because no reader would guess it from a missing log.
         publish("false")
         fail(
             f"::error::{context} produced no execution log — the action gave up "
@@ -372,8 +318,8 @@ def main() -> None:
             "(a missing/empty CLAUDE_CODE_OAUTH_TOKEN)."
         )
 
-    # Before the verdict, because every arm below can end the process: a run that
-    # errored after reaching the model still spent, and the week's total needs it.
+    # Before the verdict, because every arm below can end the process, and a run that
+    # errored can still have spent.
     bill(execution_file)
 
     result = load_result(Path(execution_file), context)

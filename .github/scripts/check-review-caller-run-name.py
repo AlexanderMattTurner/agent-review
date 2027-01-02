@@ -2,26 +2,16 @@
 """Every caller of review.yaml must end its `run-name:` with the pull request number.
 
 PROBLEM CLASS — a bound that silently has no effect because the value it reads
-is never there. dispatch-delta-review.sh stops asking for the accumulated read
-of a pull request after two failed runs, and the only thing attributing a run to
-a pull request is the caller's own `run-name:`. A caller with no such name, or
-one that puts anything after the number, matches nothing: the bound is never
-reached, and a reader that dies on every run is re-dispatched for the life of
-the pull request. Nothing goes red, so the waste is invisible.
+is never there. dispatch-delta-review.sh stops after two failed runs, and only
+the caller's `run-name:` attributes a run to a pull request.
 
-The check reads the caller's YAML and accepts two shapes, both of which end a
-dispatch run's name with `PR <number>`:
+Two shapes pass. The second keeps a `pull_request_target` run's name plain:
 
     run-name: Claude reviewers — PR ${{ inputs.pr }}
     run-name: Claude reviewers${{ inputs.pr && format(' — PR {0}', inputs.pr) || '' }}
 
-The second is the one a caller wants. A `pull_request_target` run has no
-`inputs.pr`, so its name stays plain, and only the dispatch runs the dispatcher
-filters for carry the suffix.
-
-A caller that passes `max-delta-reviews-per-pr: 0` asks for no accumulated read,
-so it needs no attribution and is exempt. Absence of that input is NOT exempt:
-review.yaml defaults it to 1.
+A caller that passes `max-delta-reviews-per-pr: 0` is exempt. Absence of that
+input is NOT exempt: review.yaml defaults it to 1.
 """
 
 import re
@@ -37,10 +27,8 @@ REVIEWER_WORKFLOW = re.compile(r"(?:^|/)\.github/workflows/review\.yaml(?:@|$)")
 DIRECT = re.compile(r"PR \$\{\{(?:[^}]|\}(?!\}))*\}\}\s*$")
 # The final `${{ … }}` of the name, whatever precedes it.
 TRAILING_EXPR = re.compile(r"\$\{\{(?P<expr>(?:[^}]|\}(?!\}))*)\}\}\s*$")
-# `format(' … PR {0}', …)` — the number is the format template's LAST field, so
-# the template's closing quote must follow it. Unanchored, this accepts
-# `format(' — PR {0} (accumulated)', …)`, whose run name ends in prose and
-# matches nothing the dispatcher looks for.
+# The closing quote must follow the number, or this accepts
+# `format(' — PR {0} (accumulated)', …)`.
 FORMATTED = re.compile(r"PR \{\d+\}'")
 
 HOW = (

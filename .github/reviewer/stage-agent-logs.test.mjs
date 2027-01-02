@@ -1,11 +1,5 @@
-// The staging step of upload-agent-logs, driven as the real script.
-//
-// Its whole job is a guarantee about what the upload directory can contain: fully
-// masked logs, or a placeholder saying why not — never raw agent output. A stub
-// redactor and a stub interpreter stand in for the engine so each outcome can be
-// forced, including the one they must not be confused with: an engine that is not
-// installed at all, which is a wiring bug and reds the job rather than publishing
-// a placeholder under a green run.
+// The staging step of upload-agent-logs, driven as the real script with a stub redactor and a
+// stub interpreter. The upload directory holds masked logs or a placeholder, never raw output.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -25,9 +19,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "stage-agent-logs.sh");
 
-// A stub standing in for redact-agent-logs.py. It honours the real contract —
-// masked output on success, and on failure NOTHING written plus a non-zero exit —
-// so the script under test meets the same interface it does in production.
+// Stands in for redact-agent-logs.py: on failure it writes NOTHING and exits non-zero.
 const REDACTOR_STUB = `#!/usr/bin/env bash
 set -euo pipefail
 out=""
@@ -123,9 +115,7 @@ test("a refused redaction leaves a placeholder, never raw logs, and stays green"
 test("an absent engine reds the job instead of publishing a placeholder", () => {
   const fx = fixture({ noEngine: true });
   const res = run(fx);
-  // The distinction this pins: a job that never installed the engine is a WIRING
-  // bug someone must fix, and a green run with a placeholder artifact is how that
-  // bug stayed unfixed. Nothing is staged, because nothing was ever redacted.
+  // A job that never installed the engine has a WIRING bug, so the run must go red.
   assert.notEqual(res.status, 0);
   assert.match(
     res.stdout,
@@ -158,9 +148,7 @@ test("PYTHON selects the interpreter the engine is probed and run through", () =
   writeFileSync(bare, PYTHON_STUB);
   chmodSync(bare, 0o755);
   // REPO_ROOT's venv is present and working, so PYTHON is OUTRANKING it here, not
-  // merely filling a hole: drop the `[[ -z "${PYTHON:-}" ]]` guard and the venv
-  // answers the probe, the run goes green, and the trusted-interpreter contract
-  // stops holding with nothing to say so.
+  // merely filling a hole.
   writeVenvPython(fx);
   const res = run(fx, { env: { PYTHON: bare, STUB_NO_ENGINE: "1" } });
   assert.notEqual(res.status, 0);

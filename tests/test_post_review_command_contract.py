@@ -1,15 +1,7 @@
 """The environment `post-review-command` runs in, pinned.
 
-A consumer hands its merge gate over as a COMMAND STRING, so nothing in that
-repository can see what this workflow exports around it. Its gate reads
-`GH_TOKEN`, `GH_REPO`, `PR` and the head sha, and a gate that finds one missing
-does not fail — it returns without posting, and the required check keeps whatever
-verdict it had before the review. That is a silently stale gate, so the contract
-is asserted here, in the repository that owns it.
-
-The head sha is `REPORT_SHA`, read LIVE rather than taken from the event: a read
-runs long enough for a push to land inside it, and a verdict posted on the
-event's sha leaves the live head with no event able to clear it.
+A gate that finds `GH_TOKEN`, `GH_REPO`, `PR` or the head sha missing returns
+without posting, so the required check stays stale.
 """
 
 import re
@@ -34,10 +26,8 @@ def _gate_steps() -> dict[str, dict]:
 
 
 def test_the_job_that_posts_the_review_re_evaluates_the_gate() -> None:
-    """A review posted with the workflow GITHUB_TOKEN fires no workflow, so the
-    job that posts one must run this step. The skip path re-posts from `gate`,
-    and the two never run in one workflow run: post needs a prepared read, gate
-    needs a prepare that skipped, so no head gets a second verdict."""
+    """A review posted with the workflow GITHUB_TOKEN fires no workflow, so the job
+    that posts one must run this step."""
     assert set(_gate_steps()) == {"post", "gate"}
     jobs = workflow_jobs(WORKFLOW)
     assert "needs.prepare.outputs.prepared == 'true'" in jobs["post"]["if"]
@@ -45,9 +35,8 @@ def test_the_job_that_posts_the_review_re_evaluates_the_gate() -> None:
 
 
 def test_a_gate_only_run_cannot_cancel_a_findings_post() -> None:
-    """GitHub cancels a PENDING job when another joins its concurrency group,
-    whatever cancel-in-progress says, so a gate-only re-post queued in post's
-    group would discard a completed read's findings."""
+    """GitHub cancels a PENDING job when another joins its concurrency group, so a
+    shared group would let a re-post discard a read's findings."""
     jobs = workflow_jobs(WORKFLOW)
     groups = {job: jobs[job]["concurrency"]["group"] for job in ("post", "gate")}
     assert groups["post"] != groups["gate"], groups
@@ -64,10 +53,8 @@ def test_the_gate_command_is_handed_the_environment_it_reads(
 
 @pytest.mark.parametrize("job", ["post", "gate"])
 def test_the_gate_post_reads_the_head_live(job: str) -> None:
-    """A verdict on the event's sha strands the live head: the push that moved it
-    yields to this run, so no later event posts one. RED if REPORT_SHA goes back
-    to the event payload here. The fallback is the head `decide` resolved, which
-    a dispatch run has although its payload names no pull request."""
+    """A push can move the head during the read, so a verdict on the event's sha
+    strands the live head."""
     step = _gate_steps()[job]
     assert "REPORT_SHA" not in step["env"], "the head is read, not taken"
     assert re.search(r"headRefOid", step["run"]), "no live head read"

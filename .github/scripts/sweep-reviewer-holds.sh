@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 # Sweep every open, non-draft, human-authored PR and re-run the reviewer evaluations
-# that no workflow event re-runs:
-#   * the reviewer's hold — approve-if-reviewer-hold-clear.sh;
-#   * the `Automated review posted` merge gate — review-findings-gate.sh;
-#   * the ACCUMULATED review of the pushes since the last one — dispatch-delta-
-#     review.sh, only when REVIEW_WORKFLOW names the workflow to dispatch.
-# GitHub fires no event when a review thread is resolved, so without this sweep a PR
-# whose author resolves every finding without pushing stays red. This script only
-# SELECTS PRs; each verdict stays in the script that owns it.
+# that no workflow event re-runs. GitHub fires no event when a review thread is resolved,
+# so without this sweep a PR whose author resolves every finding stays red.
 #
 # Env: GH_TOKEN, GH_REPO (owner/name); REVIEWER_LOGIN optional (passed through).
 #      REVIEW_WORKFLOW and MAX_DELTA_REVIEWS_PER_PR enable the accumulated read.
@@ -16,7 +10,6 @@ set -euo pipefail
 : "${GH_REPO:?GH_REPO required}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# The severity SSOT both the gate and the dispatcher read, resolved once.
 severity_config="$(cd "$here/../.." && pwd)/config/review-severities.json"
 
 # Capture into a variable so a `gh` failure trips set -e rather than sweeping nothing.
@@ -62,7 +55,6 @@ for row in "${prs[@]}"; do
     echo "sweep: PR #${pr} review gate could not be re-evaluated" >&2
     status=1
   fi
-  # Every readiness question lives in the dispatcher; this loop only offers it the PR.
   if [[ -n "${REVIEW_WORKFLOW:-}" ]] &&
     ! PR="$pr" SEVERITY_CONFIG="$severity_config" \
       bash "$here/../reviewer/dispatch-delta-review.sh"; then

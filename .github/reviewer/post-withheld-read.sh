@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body with a behavioral suite: the suite runs the real
-#   script as `bash <script>` against a localhost GitHub, so the branches are asserted but
-#   no run is ever traced.
-# Record a read that prepare-pr-review-input.sh WITHHELD, as one COMMENT review carrying
-# READ_WITHHELD_MARKER and the reason prepare wrote. review-findings-gate.sh holds the merge on
-# that marker until a later complete read, so the review must exist for the hold to say why.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
+# Record a read that prepare-pr-review-input.sh WITHHELD, as one COMMENT review that says why.
+# review-findings-gate.sh holds the merge on its marker until a later complete read.
 #
-# The review carries no read marker and no coverage stamp, so it spends no budget and claims no
-# head. A later push therefore asks for the read again and is withheld again; this posts nothing
-# when the reviewer's newest review is already a withheld notice, so the pull request gets one.
+# The review carries no read marker and no coverage stamp, so it spends no budget and claims
+# no head.
 #
 # Requires: gh authenticated (GH_TOKEN), GH_REPO, PR, PR_INPUT_DIR holding withheld.txt.
 set -euo pipefail
@@ -26,7 +22,7 @@ reason_file="${PR_INPUT_DIR}/withheld.txt"
   exit 1
 }
 
-# REST lists reviews oldest first, so the last body the reviewer posted is its newest review.
+# REST lists reviews oldest first.
 export READ_WITHHELD_MARKER
 latest="$(retry_stdout gh api --paginate "repos/${GH_REPO}/pulls/${PR}/reviews" \
   --jq '.[] | select((.user.login // "" | sub("\\[bot\\]$"; "")) == "github-actions")

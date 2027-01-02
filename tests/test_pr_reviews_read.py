@@ -1,18 +1,11 @@
-"""Behavioral tests for .github/reviewer/lib/pr-reviews.bash — the ONE PR review
-read every review-owing step goes through: the GraphQL document, the reviewer
-filter, and the latest-by-submittedAt fold.
+"""Behavioral tests for .github/reviewer/lib/pr-reviews.bash, the shared PR
+review read: the GraphQL document, the reviewer filter, and the
+latest-by-submittedAt fold.
 
-Nothing here is stubbed: the real helpers are sourced into bash and the real
-`gh` walks a localhost GitHub (FakePRReviews) that serves ONE review per page.
-That boundary is the point. The read's correctness is a PAGINATION property —
-page one of `reviews` is the OLDEST page — so a `gh` stub answering one page
-with no cursor would report that property from this file's own belief instead
-of from gh. The server also refuses a query that binds no cursor, so a
-`REVIEWS_QUERY` that lost its `$endCursor` reds every test here.
-
-Every other consumer of this library stubs `gh` at the argv level, because each
-drives a whole script whose other reads have no server. This file is where the
-shared read itself meets the real client.
+The real helpers and the real `gh` walk a localhost GitHub (FakePRReviews) that
+serves ONE review per page, oldest first, because the read's correctness is a
+PAGINATION property. The server refuses a query that binds no cursor, so a
+`REVIEWS_QUERY` without `$endCursor` reds every test here.
 """
 
 # covers: .github/reviewer/lib/pr-reviews.bash
@@ -31,8 +24,7 @@ LIB = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
 # REST `[bot]` suffix, which is why the server's nodes carry the bare form.
 REVIEWER = "github-actions"
 
-# The body-less COMMENTED review GitHub wraps around a standalone review-comment
-# POST — authored by the reviewer bot, because that is who posts the comment.
+# The body-less COMMENTED review GitHub wraps around a standalone review comment.
 SYNTHESIZED = {"state": "COMMENTED", "body": ""}
 
 
@@ -45,9 +37,8 @@ def github(tmp_path):
 def _call(
     server: FakePRReviews, snippet: str, **env: str
 ) -> subprocess.CompletedProcess:
-    """Run one read against the reviews this server holds. The snippet gets the
-    owner, name and PR number as "$2", "$3" and "$4"; `env` adds environment the
-    library reads, such as READS_MARKED_FROM."""
+    """Run one read against this server. The snippet gets the owner, name and PR
+    number as "$2", "$3" and "$4"; `env` adds variables the library reads."""
     owner, name = server.repo.split("/")
     return subprocess.run(
         [
@@ -66,9 +57,7 @@ def _call(
         env={
             **server.env,
             "REVIEWER_LOGIN_BARE": REVIEWER,
-            # A failing read must not sleep out the real backoff; the ladder
-            # itself still runs, so the exhausted-ladder path is the one
-            # exercised.
+            # Only the delay is tuned, so the real retry ladder still runs out.
             "RETRY_BASE_DELAY": "0",
             **env,
         },
@@ -82,9 +71,7 @@ def _ndjson(server: FakePRReviews) -> list[dict]:
 
 
 def _latest(server: FakePRReviews, **env: str) -> str:
-    """What both consumers compute: the budget-spending reads, folded to the
-    newest one. `real_reviewer_reviews` and `latest_of_reviews` are separate so a
-    caller can count the same walk it folds."""
+    """The budget-spending reads, folded to the newest one."""
     proc = _call(
         server, 'real_reviewer_reviews "$2" "$3" "$4" | latest_of_reviews', **env
     )
@@ -93,22 +80,15 @@ def _latest(server: FakePRReviews, **env: str) -> str:
 
 
 def _spent(server: FakePRReviews, **env: str) -> int:
-    """How many reads the PR has spent — the count decide-pr-review-trigger.sh
-    compares against `max-reviews-per-pr`."""
+    """The count decide-pr-review-trigger.sh compares to `max-reviews-per-pr`."""
     proc = _call(server, 'real_reviewer_reviews "$2" "$3" "$4" | jq -rs length', **env)
     assert proc.returncode == 0, proc.stderr
     return int(proc.stdout.strip())
 
 
 def test_the_read_walks_every_page_of_the_shared_query(github):
-    """gh walks this query with a cursor. The server serves one review per page
-    and page one is the OLDEST, so the only qualifying review sits on page
-    three: a read that stopped at page one reports an unreviewed PR.
-
-    The server refuses a query binding no `after:` cursor, so a `REVIEWS_QUERY`
-    that dropped `$endCursor` reds this file rather than passing a check for the
-    `--paginate` flag that a cursor-less query carries just as happily.
-    """
+    """The only qualifying review sits on page three, so a read that stopped at page
+    one would report an unreviewed PR."""
     github.add_review(**SYNTHESIZED, submitted_at="2026-07-01T00:00:00Z")
     github.add_review(login="a-human", submitted_at="2026-07-02T00:00:00Z")
     github.add_review(body="the real one", submitted_at="2026-07-03T00:00:00Z")
@@ -117,9 +97,8 @@ def test_the_read_walks_every_page_of_the_shared_query(github):
 
 
 def test_the_fold_picks_the_latest_by_submitted_at_across_pages(github):
-    """gh emits one page's --jq output after another, so the newest review is on
-    the LAST page and a fold picking by array order would answer the oldest.
-    The submittedAt order here is deliberately not the page order."""
+    """gh emits the pages in order, oldest first. The submittedAt order here is
+    deliberately not the page order, so a fold by array order fails."""
     github.add_review(body=_read("oldest"), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(body=_read("newest"), submitted_at="2026-07-09T00:00:00Z")
     github.add_review(body=_read("middle"), submitted_at="2026-07-05T00:00:00Z")
@@ -127,9 +106,8 @@ def test_the_fold_picks_the_latest_by_submitted_at_across_pages(github):
 
 
 def test_a_body_less_review_comment_is_not_a_review(github):
-    """THE regression the shared filter exists for: a standalone review comment
-    by the reviewer bot is wrapped in a body-less COMMENTED review, and counting
-    one satisfies a reviewed-at-all condition vacuously."""
+    """Counting GitHub's body-less wrapper would satisfy a reviewed-at-all condition
+    vacuously."""
     github.add_review(**SYNTHESIZED)
     assert _ndjson(github) == []
     assert _latest(github) == ""
@@ -142,23 +120,19 @@ def test_another_actors_review_is_not_the_reviewers(github):
 
 @pytest.mark.parametrize("state", ["COMMENTED", "APPROVED", "CHANGES_REQUESTED"])
 def test_every_verdict_the_reviewer_posts_is_read(github, state):
-    """The read reports WHAT the reviewer said; which states matter is each
-    caller's question, so no state is dropped here."""
+    """Which states matter is each caller's question, so the read drops none."""
     github.add_review(state=state)
     assert [r["state"] for r in _ndjson(github)] == [state]
 
 
 def test_a_dismissed_review_is_still_a_spent_read(github):
-    """DISMISSED is deliberately NOT filtered here: a dismissed review still
-    proves the one whole-diff read was spent, which is what
-    decide-pr-review-trigger.sh and recheck-pr-review-owed.sh ask."""
+    """A dismissed review still proves the whole-diff read was spent."""
     github.add_review(state="DISMISSED")
     assert [r["state"] for r in _ndjson(github)] == ["DISMISSED"]
 
 
 def test_the_count_grows_with_every_real_review(github):
-    """`max-reviews-per-pr` above 1 is a comparison against this count, so the
-    count has to rise per review rather than saturate at "some review exists"."""
+    """`max-reviews-per-pr` above 1 needs a count that rises per review."""
     github.add_review(body=_read("one"), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(body=_read("two"), submitted_at="2026-07-02T00:00:00Z")
     github.add_review(**SYNTHESIZED, submitted_at="2026-07-03T00:00:00Z")
@@ -166,32 +140,27 @@ def test_the_count_grows_with_every_real_review(github):
 
 
 def test_the_review_id_survives_as_a_string(github):
-    """Review database ids exceed Int32, which GraphQL's Int-typed databaseId
-    errors on — so the query reads fullDatabaseId and the read stringifies it."""
+    """Review database ids exceed Int32, which GraphQL's Int-typed databaseId errors
+    on, so the query reads fullDatabaseId."""
     github.add_review()
     assert _ndjson(github)[0]["reviewId"] == "4802416227"
 
 
 def test_the_read_never_touches_the_rest_reviews_endpoint(github):
-    """The one shared read is GraphQL. The server answers REST from the same
-    reviews, so a read that went back to that endpoint is caught by the answer
-    it computes rather than reported as an unmodelled path."""
+    """The server also answers REST, so only the recorded path shows a switch."""
     github.add_review()
     _ndjson(github)
     assert not [p for p in github.paths("GET") if "/reviews" in p], github.requests
 
 
 def test_a_failed_read_is_non_zero_once_the_ladder_is_exhausted(github):
-    """Can't-verify must reach the caller as a failure: a read that answered
-    empty on an outage would report an unreviewed PR for a reviewed one."""
+    """An empty answer on an outage would report a reviewed PR as unreviewed."""
     github.add_review()
     github.fail_reads = True
     assert _call(github, 'reviewer_reviews_ndjson "$2" "$3" "$4"').returncode != 0
 
 
-# The exact body auto-approve-skipped-pr.sh posts, read out of the ONE definition
-# both it and the read share, so a renamed marker reds here rather than silently
-# splitting producer from consumer.
+# Markers come from the library, which the producers share, so a rename reds here.
 def _lib_marker(name: str) -> str:
     proc = subprocess.run(
         ["bash", "-c", f'source "$1"; printf %s "${name}"', "_", str(LIB)],
@@ -209,17 +178,13 @@ def _marker() -> str:
 
 
 def _read(body: str) -> str:
-    """A review body stamped as a whole-diff read, the way post-pr-review.sh stamps
-    it. Read out of the library so a renamed marker reds here."""
+    """A review body stamped as a whole-diff read, as post-pr-review.sh stamps it."""
     return f"{body}\n\n{_lib_marker('WHOLE_DIFF_READ_MARKER')}"
 
 
 def test_the_stand_in_approval_does_not_spend_the_one_read(github):
-    """The auto-approve job posts its APPROVE with GITHUB_TOKEN, so it carries the
-    reviewer's own login and a non-empty body. Counted as a review it latches the
-    PR permanently unread: the reviewer's decide step answers "already reviewed"
-    on every later event, so a PR that leaves the skip class — or that asks for a
-    read with the `needs-auto-review` label — never gets its first pass."""
+    """The auto-approve job posts its APPROVE under the reviewer's own login with a
+    non-empty body. Counted as a read, it would latch the PR permanently unread."""
     github.add_review(
         state="APPROVED",
         body=f"{_marker()}\nAutomated approval: this PR type isn't Claude-reviewed.",
@@ -229,18 +194,16 @@ def test_the_stand_in_approval_does_not_spend_the_one_read(github):
 
 
 def test_the_gate_s_read_still_counts_the_stand_in_approval(github):
-    """The two questions differ. `reviewer_reviews_ndjson` answers whether a review
-    EXISTS for the review-findings gate and the review-required ruleset, and the
-    stand-in approval is exactly that review — the skipped PR strands on a red
-    check without it."""
+    """`reviewer_reviews_ndjson` answers whether a review EXISTS, and the stand-in
+    approval is one. Without it the skipped PR strands on a red check."""
     body = f"{_marker()}\nAutomated approval: this PR type isn't Claude-reviewed."
     github.add_review(state="APPROVED", body=body, submitted_at="2026-07-01T00:00:00Z")
     assert [r["state"] for r in _ndjson(github)] == ["APPROVED"]
 
 
 def test_a_real_review_after_a_stand_in_approval_still_spends_the_read(github):
-    """Dropping the stand-in must not drop a real review that came after it —
-    otherwise the marker turns every such PR into an unlimited review budget."""
+    """Dropping the stand-in must not drop a real review after it, or such a PR gets
+    an unlimited review budget."""
     github.add_review(
         state="APPROVED",
         body=f"{_marker()}\nAutomated approval.",
@@ -255,11 +218,9 @@ def test_a_real_review_after_a_stand_in_approval_still_spends_the_read(github):
 
 
 def test_an_unmarked_bot_review_spends_no_read(github):
-    """The filter SELECTS the read marker IN, so a review this bot posted without
-    reading a diff costs nothing. A consumer repository posts several under the same
-    identity — an approval once the reviewer's hold clears is the one that bites, and
-    it carries no marker of its own for this reviewer to exclude. Counted as a read
-    it eats one of the reads `max-reviews-per-pr: 2` paid for, silently."""
+    """The filter SELECTS the read marker IN. A consumer posts other reviews under
+    the same identity, such as an approval once the hold clears, and those carry no
+    marker to exclude."""
     github.add_review(
         state="APPROVED",
         body="Automated approval: the reviewer's hold is clear.",
@@ -270,8 +231,7 @@ def test_an_unmarked_bot_review_spends_no_read(github):
 
 
 def test_an_older_reviewer_s_too_large_notice_spends_no_read(github):
-    """An older reviewer posted this notice instead of reading a large diff. It
-    read nothing, so the pull request's next push still buys the read."""
+    """This notice read nothing, so the next push still buys the read."""
     github.add_review(
         state="COMMENTED",
         body="too large\n<!-- oversized-review -->",
@@ -281,11 +241,9 @@ def test_an_older_reviewer_s_too_large_notice_spends_no_read(github):
 
 
 def test_a_review_older_than_the_caller_s_cutover_spends_a_read(github):
-    """A consumer that has just bumped its pin holds pull requests reviewed by the
-    OLDER reviewer, which stamped nothing. On the stamp alone each of them reads as
-    never reviewed, and the next push buys a second whole-diff read — the largest
-    single cost this reviewer can incur, and one the caller already paid once.
-    READS_MARKED_FROM is that caller's cutover moment."""
+    """Reviews from before the stamp carry no marker, so on the stamp alone the next
+    push would buy a second whole-diff read. READS_MARKED_FROM is the caller's
+    cutover moment."""
     github.add_review(
         state="COMMENTED",
         body="## Review\n\nfindings from the reviewer that stamped nothing",
@@ -296,9 +254,7 @@ def test_a_review_older_than_the_caller_s_cutover_spends_a_read(github):
 
 
 def test_a_review_after_the_cutover_still_needs_its_stamp(github):
-    """The term retires itself: past the cutover the stamp decides again, so the
-    stand-in approval a consumer posts under this same bot identity keeps costing
-    nothing."""
+    """Past the cutover the stamp decides again."""
     github.add_review(
         state="APPROVED",
         body=f"{_marker()}\nAutomated approval.",
@@ -308,10 +264,8 @@ def test_a_review_after_the_cutover_still_needs_its_stamp(github):
 
 
 def test_a_pre_cutover_stand_in_approval_still_spends_no_read(github):
-    """The cutover says an unstamped review was a read, and the stand-in approval is
-    the one unstamped review this library knows was NOT. Counted, it latches a
-    skipped PR unread: its `synchronize` never buys the first pass once the PR
-    leaves the skip class, silently and with a green job."""
+    """The cutover counts unstamped reviews as reads, but the stand-in approval is
+    known NOT to be one. Counted, it would latch a skipped PR unread."""
     github.add_review(
         state="APPROVED",
         body=f"{_marker()}\nAutomated approval: this PR type isn't Claude-reviewed.",
@@ -326,8 +280,8 @@ def test_a_pre_cutover_stand_in_approval_still_spends_no_read(github):
 )
 def test_a_cutover_that_is_not_an_rfc3339_utc_timestamp_is_refused(github, value):
     """The compare is lexicographic, so only UTC with no fraction orders correctly.
-    Both malformed directions are silent: a value sorting high marks every review
-    read (never reviewed again), one sorting low is a no-op the caller believes in."""
+    A value that sorts high marks every review read; one that sorts low does
+    nothing."""
     proc = _call(
         github,
         'require_reads_marked_from; real_reviewer_reviews "$2" "$3" "$4"',
@@ -344,9 +298,8 @@ def test_an_empty_cutover_passes_the_check_it_opts_out_of(github):
 
 # ── The coverage stamp ────────────────────────────────────────────────────────
 #
-# Every posted review records WHICH head it read. These tests drive the same
-# producer post-pr-review.sh calls and the same readers the gate, the dispatcher
-# and the decide step call, against the real paginating server.
+# Every posted review records WHICH head it read. These tests drive the producer
+# post-pr-review.sh calls and the readers its consumers call.
 
 HEAD_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 HEAD_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -355,8 +308,7 @@ REVIEWER_SHA = "dddddddddddddddddddddddddddddddddddddddd"
 
 
 def _stamp(head: str, *, read: str = "first", scope: str = "whole") -> str:
-    """The stamp line, built by the library function post-pr-review.sh calls, so
-    a test never hand-writes the format the readers below parse."""
+    """The stamp line, from the library function post-pr-review.sh calls."""
     proc = subprocess.run(
         [
             "bash",
@@ -400,8 +352,7 @@ def _deltas(server: FakePRReviews, **env: str) -> int:
 
 
 def test_a_stamped_review_names_the_head_base_and_reviewer_it_read(github):
-    """The round trip the whole scheme rests on: what the poster writes is what
-    every reader gets back."""
+    """What the poster writes is what every reader gets back."""
     github.add_review(body=_stamped(HEAD_A))
     assert _coverage(github) == {
         "head": HEAD_A,
@@ -414,9 +365,8 @@ def test_a_stamped_review_names_the_head_base_and_reviewer_it_read(github):
 
 
 def test_the_newest_stamp_wins_across_pages(github):
-    """The server serves one review per page, oldest first, so the newest stamp
-    arrives LAST. A fold picking by array order reports the head an older review
-    covered, and the gate then greens a PR whose newer pushes nobody read."""
+    """The newest stamp arrives LAST. A fold by array order would report an older
+    head, and the gate would green pushes nobody read."""
     github.add_review(body=_stamped(HEAD_A), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(login="a-human", submitted_at="2026-07-02T00:00:00Z")
     github.add_review(
@@ -430,9 +380,8 @@ def test_the_newest_stamp_wins_across_pages(github):
 
 
 def test_an_unstamped_read_still_reports_the_commit_it_reviewed(github):
-    """Reviews posted before the stamp existed carry the read marker and the
-    commit GitHub recorded. Reading nothing from them would hand every open PR a
-    fresh accumulated read the moment this lands."""
+    """A review without the stamp still has the commit GitHub recorded. Ignoring it
+    would hand the PR a fresh accumulated read."""
     github.add_review(body=_read("pre-stamp"))
     coverage = _coverage(github)
     assert coverage["read"] == "first"
@@ -440,10 +389,8 @@ def test_an_unstamped_read_still_reports_the_commit_it_reviewed(github):
 
 
 def test_an_accumulated_read_does_not_spend_the_first_read_budget(github):
-    """The two budgets are separate, and this is where that separation lives: a
-    delta-stamped review is invisible to the count decide compares against
-    `max-reviews-per-pr`, so an accumulated read can never starve a PR of the
-    first pass it is still owed."""
+    """A delta-stamped review is invisible to the `max-reviews-per-pr` count, so it
+    can never starve a PR of its first pass."""
     github.add_review(body=_stamped(HEAD_A))
     github.add_review(
         body=_stamped(HEAD_B, read="delta", scope=f"since:{HEAD_A}"),
@@ -454,11 +401,9 @@ def test_an_accumulated_read_does_not_spend_the_first_read_budget(github):
 
 
 def test_the_trusted_stamp_appended_last_wins_over_an_echoed_one(github):
-    """The poster appends its own stamp AFTER the model's text, which comes from
-    an untrusted diff. A stamp the model echoed earlier in the body must not be
-    read: here it claims a delta read of another head, which would hide the first
-    read from its budget and report a head nobody read. Both the raw and the
-    defused spelling of the echo are in the body."""
+    """The poster appends its stamp AFTER the model's text, which comes from an
+    untrusted diff. A stamp echoed earlier in the body must not be read, raw or
+    defused: it could hide the first read and claim a head nobody read."""
     echoed = _stamp(HEAD_B, read="delta", scope=f"since:{HEAD_A}")
     defused = echoed.replace("<!--", "&lt;!--")
     github.add_review(body=f"{echoed}\n{defused}\n{_stamped(HEAD_A)}")
@@ -469,10 +414,8 @@ def test_the_trusted_stamp_appended_last_wins_over_an_echoed_one(github):
 
 
 def test_a_pr_with_no_review_at_all_reports_no_coverage(github):
-    """Empty, not a zero-valued record: the gate's clause (c) and the dispatcher
-    both key on "nothing covers this yet" to stand down, and a record claiming
-    an empty head would read as coverage of the commit named by the empty
-    string."""
+    """Empty, not a zero-valued record: a record with an empty head would read as
+    coverage."""
     assert _coverage(github) == {}
     assert _deltas(github) == 0
 
@@ -486,11 +429,9 @@ def _abandoned(server: FakePRReviews, **env: str) -> str:
 
 
 def test_a_give_up_notice_leaves_the_covered_head_and_its_time_alone(github):
-    """The notice keeps the head an EARLIER review covered, because nothing read
-    the new one. Folded in as the newest coverage it would also carry its OWN
-    submittedAt, and that timestamp is where the dispatcher starts the window it
-    counts failed runs over — so each notice would forgive the failures that
-    produced it and re-arm the two-strike bound it exists to make final."""
+    """The notice read nothing, and the dispatcher counts failed runs from the newest
+    coverage's submittedAt. Folded in, each notice would forgive the failures that
+    produced it and re-arm the retries."""
     github.add_review(body=_stamped(HEAD_A), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(
         body=f"the read was abandoned\n{_stamp(HEAD_A, read='delta', scope='failed')}",
@@ -502,7 +443,7 @@ def test_a_give_up_notice_leaves_the_covered_head_and_its_time_alone(github):
 
 
 def test_a_real_delta_read_after_a_give_up_notice_still_wins(github):
-    """Dropping the notice from the fold must not drop a later real read with it."""
+    """Dropping the notice must not drop a later real read with it."""
     github.add_review(body=_stamped(HEAD_A), submitted_at="2026-07-01T00:00:00Z")
     github.add_review(
         body=f"abandoned\n{_stamp(HEAD_A, read='delta', scope='failed')}",
@@ -516,9 +457,8 @@ def test_a_real_delta_read_after_a_give_up_notice_still_wins(github):
 
 
 def test_the_abandoned_read_is_terminal_whatever_the_budget(github):
-    """The gate asks this instead of comparing the spent count to the budget. A
-    notice counted as ONE spent read leaves a budget above 1 with room, so the
-    gate waits for a read the dispatcher has already refused to ask for again."""
+    """The gate asks this instead of the spent count. A notice counts as ONE read, so
+    a budget above 1 would wait for a read the dispatcher refuses to repeat."""
     assert _abandoned(github) == "false"
     github.add_review(body=_stamped(HEAD_A), submitted_at="2026-07-01T00:00:00Z")
     assert _abandoned(github) == "false"

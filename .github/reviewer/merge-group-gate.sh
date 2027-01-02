@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
-# kcov-exclude: a GitHub Actions step body with a behavioral suite: the suite runs the real
-#   script as `bash <script>` against a stubbed `gh` on PATH, so no run is ever traced.
-# The merge-queue leg of the review gate: run review-findings-gate.sh for EVERY pull
-# request a merge-group batch carries, and exit non-zero when any of them is red.
+# kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
+# Run review-findings-gate.sh for EVERY pull request a merge-group batch carries, and
+# exit non-zero when any of them is red or undecided.
 #
 # PROBLEM CLASS — a merge-queue job that gates only the pull request its ref names.
-# The queue ref names only the LAST pull request of a batch, so a job that reads the
-# ref alone lets every other pull request in the batch reach the default branch with
-# no verdict. This repository's own queue job and the job a consumer copies both call
-# this script, so the two cannot drift apart.
-#
-# Every pull request is evaluated even after a red one, so the log names all of them.
-# Any non-zero gate exit counts as red: a gate that could not decide must not merge.
 #
 # Env: GH_TOKEN, GH_REPO, MG_BASE_REF, MG_HEAD_SHA, MG_REF, SEVERITY_CONFIG, and the
 # gate's own optional settings. REPORT_SHA must be unset: in the queue the job's own

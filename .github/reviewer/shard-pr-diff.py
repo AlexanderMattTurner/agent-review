@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
 """Split a unified diff into per-file shards small enough for one model read.
 
-The PR reviewer reads the whole diff in one context, so above roughly 12,000
-lines (~13.6 tokens/line, measured) it no longer fits and is read in shards.
-
-Shards never split a file. A reviewer handed half a hunk cannot tell an unsafe
-change from a truncation, so a file bigger than the shard budget gets its own
-oversize shard instead: still a complete file, just a larger read. The caller
-sees `oversize` in the manifest and can decide.
+Shards never split a file, because a reviewer handed half a hunk cannot tell an unsafe
+change from a truncation. A file bigger than the shard budget gets its own shard, marked
+`oversize` in the manifest.
 
 --max-shards is GitHub's limit on one matrix. A diff that would need more shards
-gets a larger per-shard budget until it fits, so every line still lands in a
-shard; the manifest's `max_lines` records the budget used.
-
-Every shard is read the same way: the same prompt, the same models and the
-same credential ladder as a whole-diff read. Only the slice of diff differs.
+gets a larger per-shard budget until it fits; the manifest's `max_lines` records it.
 
 Emits into --out-dir: `shard-NN.diff` per shard plus `manifest.json` carrying the
-per-shard line counts and file lists, and the totals a review's coverage line is
-built from. With GITHUB_OUTPUT set, also emits `shard_count` and `shards` (a JSON
-array of shard basenames, for a workflow matrix).
+per-shard line counts and file lists, and the totals. With GITHUB_OUTPUT set, also
+emits `shard_count` and `shards` (a JSON array of shard basenames, for a workflow
+matrix).
 
 Exit codes: 0 on success, 1 on an input that is not a diff at all.
 """
@@ -36,12 +28,8 @@ from _diff_sections import FILE_HEADER, file_path_of, split_into_files  # noqa: 
 
 
 def pack(files: list[list[str]], max_lines: int) -> list[list[list[str]]]:
-    """Greedily group whole file sections into shards of at most max_lines.
-
-    Greedy, not optimal bin-packing: shard count is what matters and greedy is
-    within one shard of optimal here, while preserving the diff's own file order
-    so a reviewer reads related files together.
-    """
+    """Greedily group whole file sections into shards of at most max_lines, in the
+    diff's own file order, so a reviewer reads related files together."""
     shards: list[list[list[str]]] = []
     current: list[list[str]] = []
     current_lines = 0

@@ -1,29 +1,18 @@
 name: Review gate
 
-# The merge gate for the automated reviewer, as a STATUS CHECK rather than a
-# review verdict: auto-merge does not wait for a review that has not been
-# submitted yet. This job CALLS the exported review-findings-gate.yaml, which
-# owns the predicate. The skip set is left EMPTY: this repository's reviewer
-# reads every pull request.
+# The merge gate for the automated reviewer, as a STATUS CHECK: auto-merge does not wait for a
+# review nobody has submitted yet.
 #
 # SECURITY — no PR-authored code is checked out or executed.
-#
-# The `pull_request_target` leg runs the default branch's copy of this file; the
-# `pull_request_review` leg runs the pull request's own copy.
 on: # zizmor: ignore[dangerous-triggers] — no PR code executes: API-only scripts off a pinned clone and a default-branch checkout
   pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize, labeled]
-  # A HUMAN submitting or dismissing a review flips the predicate. The reviewer's
-  # own review re-posts this verdict through `post-review-command` instead.
   pull_request_review:
     types: [submitted, dismissed]
-  # Resolution fires no event at all; the twice-hourly sweep clears that case.
   pull_request_review_comment:
     types: [created]
 
-# Queue, never cancel: a cancel before the POST leaves a stale verdict. Keyed
-# PER HEAD because webhook delivery is unordered, and this OUTER group is
-# evaluated before the called workflow's own.
+# Queue, never cancel: a cancel before the POST leaves a stale verdict.
 concurrency:
   group: review-gate-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: false
@@ -33,9 +22,7 @@ permissions: {}
 jobs:
   # No job-level `if:`: a skipped run could displace a queued one and post nothing.
   review-posted:
-    # The job name MUST NOT be the required-check context: its own green check run
-    # would satisfy the context even when the status it posted is RED. The context
-    # is registered by the never-firing job in review-gate-context.yaml.
+    # Never the required-check context: its green check run would satisfy it.
     name: Evaluate the automated-review gate # required-check: false  # this job reports whether the EVALUATION ran; the gate itself is the status it posts
     permissions:
       contents: read # the export sparse-checks-out the severity SSOT
@@ -44,12 +31,9 @@ jobs:
     uses: ./.github/workflows/review-findings-gate.yaml
     with:
       reviewer-repository: ${{ github.repository }}
-      # The DEFAULT BRANCH, not `github.sha`: on the review events `github.sha` is a
-      # merge commit that `git clone` does not fetch.
+      # On the review events `github.sha` is a merge commit that `git clone` does not fetch.
       reviewer-ref: ${{ github.event.repository.default_branch }}
-      # BYTE-IDENTICAL to the `name:` of the job in review-gate-context.yaml.
+      # BYTE-IDENTICAL to the job `name:` in review-gate-context.yaml.
       status-context: Automated review posted
-      # `failure`, not `pending`: a pending status does not appear in `gh pr checks`.
+      # A pending status does not appear in `gh pr checks`.
       unreviewed-state: failure
-      # No `max-delta-reviews-per-pr`: the gate reads it from the severity config,
-      # the one number the merge-queue leg reads too.

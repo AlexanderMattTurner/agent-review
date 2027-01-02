@@ -26,14 +26,9 @@ def write(path: Path, content: str) -> None:
 def parse_outputs(github_output: Path) -> dict[str, str]:
     """Parse a GITHUB_OUTPUT file, rejecting what the real runner rejects.
 
-    The runner reads `key=value` one line at a time, so a value that spans lines
-    leaves its continuation sitting on its own; finding no `=` there, the runner
-    aborts the whole step with `Unable to process file command 'output'
-    successfully. Invalid format`. A parser that skipped such a line would call a
-    file green that kills the sync in production, and multi-line values are
-    exactly what `cap_body_field` produces the moment a cap fires — so the strict
-    read is what makes any capping test mean anything at all.
-    """
+    The runner reads `key=value` one line at a time, so the continuation of a
+    multi-line value aborts the step with `Invalid format`. `cap_body_field` produces
+    such values, so a lenient parser would hide that failure."""
     text = github_output.read_text(encoding="utf-8")
     result: dict[str, str] = {}
     lines = text.splitlines()
@@ -277,10 +272,8 @@ def test_no_base_conflict_when_local_differs_without_prev_sha(workdir: Path) -> 
     outputs = parse_outputs(output_file)
     assert outputs["has_conflicts"] == "true"
     assert "config/a.txt" in outputs["conflict_files"]
-    # Both versions survive as conflict markers. The sync used to `cp` the
-    # template over the local file and tell the reader to restore whatever it
-    # had just destroyed; a first sync is exactly when the adopter's own
-    # content is least recoverable, so nothing here overwrites it.
+    # Both versions survive as conflict markers: a first sync must not overwrite
+    # the adopter's own content.
     merged = (child / "config" / "a.txt").read_text(encoding="utf-8")
     assert "local version" in merged
     assert "template version" in merged
@@ -428,12 +421,8 @@ def test_a_directory_opt_in_covers_the_files_under_it(workdir: Path) -> None:
 
 
 def test_a_file_the_adopter_deleted_is_not_re_added(workdir: Path) -> None:
-    """A template file the adopter deleted after a sync stays deleted.
-
-    Case 1 copies in any template file the adopter lacks, so a deletion there
-    used to survive only until the next sync. A commit in the adopter that
-    deleted the path is the adopter saying it does not want the file.
-    """
+    """A template file the adopter deleted after a sync stays deleted: the deletion
+    commit says the adopter does not want it."""
     child = workdir / "child"
     template = workdir / "template"
     write(template / "config" / "kept.txt", "x\n")
@@ -595,10 +584,8 @@ def test_writes_template_version_with_trailing_newline(workdir: Path) -> None:
 
 
 def test_symlink_in_child_is_left_untouched(workdir: Path) -> None:
-    """A child path that is a symlink (e.g. a dotfiles repo pointing
-    .claude/settings.json into a repo it clones at runtime) must be preserved,
-    not overwritten. A dangling symlink previously crashed `cp`; a live one
-    would clobber the link target instead of the link."""
+    """A child path that is a symlink must be preserved, not overwritten. `cp` crashes
+    on a dangling symlink and clobbers the link target of a live one."""
     child = workdir / "child"
     template = workdir / "template"
     write(template / "config" / "a.txt", "template content\n")
@@ -671,18 +658,10 @@ def test_fails_loudly_without_github_output(workdir: Path) -> None:
 
 
 def test_survives_self_overwrite_with_longer_file(workdir: Path) -> None:
-    """The script lives under a synced path, so a sync overwrites its own file
-    mid-run. When the replacement is LONGER than the running file, a bash that
-    keeps reading the on-disk script resumes at a stale byte offset and dies
-    with "unexpected EOF". The script must re-exec from an immutable copy so
-    self-overwrite (even with a longer, deliberately broken tail) is harmless.
-
-    Runs the CHILD's own committed copy (relative path), not the repo SCRIPT,
-    because only overwriting the file bash is executing triggers the bug. CI runs
-    the template's copy, but the script still ships under a synced path, so a
-    consumer that runs its own copy by hand hits this. Removing the re-exec guard
-    flips this test red.
-    """
+    """A sync overwrites this script's own file mid-run. When the replacement is
+    LONGER, a bash still reading the on-disk script resumes at a stale byte offset
+    and dies, so the script must re-exec from an immutable copy. This runs the CHILD's
+    own copy, because only overwriting the executing file triggers the bug."""
     child = workdir / "child"
     template = workdir / "template"
     script_rel = ".github/scripts/template-sync.sh"
@@ -734,15 +713,11 @@ def test_survives_self_overwrite_with_longer_file(workdir: Path) -> None:
 
 
 def test_silent_downgrade_is_surfaced_loudly(workdir: Path) -> None:
-    """A "clean" 3-way auto-merge that drops adopter content must be reported,
-    not trusted. RED without the count_dropped_lines guard: the file still
-    auto-merges and loses the line, but has_downgrades stays absent/false.
+    """A "clean" 3-way auto-merge that drops adopter content must be reported.
 
-    Scenario reproduces a stale merge base: the base still carries a line the
-    template later removed while the local copy also carried it and independently
-    added its own line. git merges cleanly (template's deletion + local's
-    addition are disjoint), so the removed line vanishes with no conflict.
-    """
+    The base and the local copy carry a line the template later removed, and the local
+    copy adds its own line elsewhere. git merges the disjoint edits cleanly, so the
+    removed line vanishes with no conflict."""
     child = workdir / "child"
     template = workdir / "template"
 

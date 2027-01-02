@@ -2,14 +2,8 @@
 # kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
 # Report every way the automated reviewer fell short on this run, as ONE message.
 #
-# With REVIEWER_DEFECT_ISSUE set this comments on that issue in GH_REPO; empty, or when GitHub
-# refuses the comment, it writes the same text to the job summary and a warning.
-#
-# Shortfalls, in the order reported:
-#   - the read job delivered nothing to fold (FOLD_OUTCOME failure or skipped);
-#   - some shard delivered no review ($PR_INPUT_DIR/incomplete-read.txt, from the fold);
-#   - each line post-pr-review.sh appended to REVIEWER_SHORTFALL_FILE;
-#   - posting the review failed (POST_OUTCOME failure).
+# With REVIEWER_DEFECT_ISSUE set this comments on that issue in GH_REPO. When it is empty, or
+# GitHub refuses the comment, the same text goes to the job summary and a warning.
 #
 # Requires: GH_REPO, PR, HEAD_SHA, RUN_URL. Optional: GH_TOKEN, REVIEWER_DEFECT_ISSUE, PR_INPUT_DIR,
 # REVIEWER_SHORTFALL_FILE, READ_RESULT, FOLD_OUTCOME, POST_OUTCOME, GITHUB_STEP_SUMMARY.

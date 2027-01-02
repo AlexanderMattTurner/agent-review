@@ -1,18 +1,14 @@
 name: Claude reviewer-hold sweeper
 
-# Periodically re-derive both pieces of automated-reviewer state on every open PR:
-# the hold that clears once all of the reviewer's threads are resolved, and the
-# `Automated review posted` merge gate. GitHub has no workflow trigger for a
-# resolved review thread, so this cron sweep is the safety net for a resolve
-# with no push. Both scripts read live state, so a sweep is idempotent.
+# GitHub has no workflow trigger for a resolved review thread, so this sweep re-derives the
+# reviewer's hold and the `Automated review posted` gate on every open PR.
 #
-# SECURITY — schedule + workflow_dispatch run from the DEFAULT branch. The job
-# checks out ONLY the trusted scripts and executes no PR code. Least privilege:
-# contents:read + pull-requests:write + statuses:write, nothing else.
+# SECURITY — runs from the DEFAULT branch, checks out ONLY the trusted scripts, and executes
+# no PR code.
 
 on:
   schedule:
-    # Twice hourly, offset off the top of the hour to dodge the scheduler rush.
+    # Offset off the top of the hour to dodge the scheduler rush.
     - cron: "23,53 * * * *"
   workflow_dispatch:
 
@@ -29,24 +25,20 @@ jobs:
       statuses: write # re-post the `Automated review posted` verdict per PR
       actions: write # start the accumulated review of a PR that is ready to merge
     env:
-      # The sweep's own PR listing runs on the Actions token.
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      # The only rung the sweep gets, and no PAT: GitHub bars the Actions token from
-      # approving, so the sweep clears a hold by dismissing it, rather than mint an approval on a PR no push-time review just examined.
+      # No PAT: GitHub bars the Actions token from approving, so the sweep clears a hold by
+      # dismissing it.
       GH_TOKEN_ACTIONS: ${{ secrets.GITHUB_TOKEN }}
-      # The gate links its status back to the run that posted it.
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      # Naming the reviewer workflow turns the accumulated read on, bounded by
-      # `max_delta_reviews_per_pr` in the severity config.
+      # Turns the accumulated read on, bounded by `max_delta_reviews_per_pr`.
       REVIEW_WORKFLOW: claude-review.yaml
     steps:
       - name: Checkout the trusted approval and gate scripts (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # review-findings-gate.sh's libraries and the severity SSOT live outside
-          # .github/scripts, so each is named here.
+          # Some of these files live outside .github/scripts, so each is named.
           sparse-checkout: |
             .github/scripts
             .github/reviewer/review-findings-gate.sh

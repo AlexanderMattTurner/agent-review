@@ -1,41 +1,20 @@
 """Real HTTPS GitHub API servers, so tests drive the REAL `gh` binary.
 
-Nothing here fakes `gh`. The tests run the real `gh` and the real reviewer
-scripts unmodified; what is simulated is GitHub itself — a localhost HTTPS
-server holding mutable state and answering the endpoints the mechanism under
-test uses. That boundary is what makes the tests worth running: a wrong request
-path, a malformed body, a flag the CLI does not accept, or a response shape gh
-rejects all surface as a loud failure, none of which an argv-level `gh` stub can
-see.
-
-Two mechanics make it work, both observed rather than assumed:
+The tests run the real `gh` and the real reviewer scripts unmodified. Only GitHub
+is simulated, by a localhost HTTPS server with mutable state. A wrong request
+path, a malformed body or a bad flag therefore fails the test.
 
   * gh treats any GH_HOST other than github.com as GitHub Enterprise and talks
-    to `https://HOST/api/v3/…`, so the server must serve TLS — plain HTTP is
-    refused with "first record does not look like a TLS handshake".
-  * gh is a Go program, and Go's x509 loader honours SSL_CERT_FILE, so pointing
-    it at a throwaway self-signed cert is enough to be trusted. No verification
-    is disabled anywhere.
+    to `https://HOST/api/v3/…`, so the server must serve TLS.
+  * On Linux, Go's x509 loader honours SSL_CERT_FILE, so gh trusts a throwaway
+    self-signed cert with verification still on.
 
 PROBLEM CLASS — a real-gh fixture that cannot trust its own self-signed CA on
-macOS. That second mechanic is LINUX-ONLY: on macOS Go builds its root pool from
-the system Security framework and ignores SSL_CERT_FILE, so gh rejects this
-server's certificate with `tls: failed to verify certificate: x509: certificate
-signed by unknown authority`. `_LocalGitHub` therefore SKIPS itself on darwin,
-in its constructor, and skips again on a host with no `gh` at all.
+macOS. Go builds its root pool there from the system Security framework and
+ignores SSL_CERT_FILE, so `_LocalGitHub` skips itself on darwin.
 
-`_LocalGitHub` carries the transport, plus the two things every table would
-otherwise restate: `GET /api/v3/meta`, the probe each gh command opens with, and
-the 404 that names any path no table modelled — so a script reaching for an
-unmodelled endpoint fails loudly instead of reading a plausible empty answer.
-Each subclass supplies only its own endpoints, via `resolve`.
-
-`FakePRReviews` — the shared PR-review read in lib/pr-reviews.bash.
-
-`FakeReviewPoster` — the reviewer's posting surface, including the 422 the
-degraded path exists for.
-
-`FakePrStatus` — one open PR, its check runs and its review threads.
+`_LocalGitHub` carries the transport, the `/api/v3/meta` probe and the 404 for an
+unmodelled path. Each subclass supplies its own endpoints via `resolve`.
 """
 
 import functools
@@ -84,9 +63,8 @@ def _fragments(document: DocumentNode) -> dict[str, FragmentDefinitionNode]:
 
 
 def _selections(node, fragments: dict) -> list[FieldNode]:
-    """The fields `node` selects, with fragment spreads resolved in place — which
-    is where a fragment's connections really nest, and what a text scan of gh's
-    query (whose whole projection is one fragment) cannot see."""
+    """The fields `node` selects, with fragment spreads resolved in place. gh's
+    whole projection is one fragment, so its connections nest there."""
     fields: list[FieldNode] = []
     for selection in node.selection_set.selections if node.selection_set else ():
         if isinstance(selection, FieldNode):
@@ -137,8 +115,7 @@ def _after_cursor(
 
 
 def _pr_list_reply(nodes: list[dict]) -> tuple[int, object]:
-    """GitHub's envelope around a one-page `pr list` result. gh parses this, so
-    its shape is a contract every server answering a listing must meet."""
+    """GitHub's envelope around a one-page `pr list` result, in the shape gh parses."""
     return 200, {
         "data": {
             "repository": {
@@ -154,8 +131,8 @@ def _pr_list_reply(nodes: list[dict]) -> tuple[int, object]:
 
 @functools.lru_cache(maxsize=8)
 def _minted_cert(sans: str, cn: str) -> tuple[bytes, bytes]:
-    """The RSA-2048 cert+key bytes for one (SANS, CN) pair, minted once per
-    worker process rather than once per test — the keygen alone costs seconds."""
+    """The RSA-2048 cert+key bytes for one (SANS, CN) pair. Cached per worker
+    process, because the keygen costs seconds."""
     with tempfile.TemporaryDirectory() as scratch:
         cert, key = Path(scratch) / "cert.pem", Path(scratch) / "key.pem"
         proc = run_capture(
@@ -201,14 +178,12 @@ def self_signed_cert(
 class _LocalGitHub:
     """A GitHub over TLS on localhost, plus the env that points real `gh` at it.
 
-    Used as a context manager so the socket and serving thread die with the test.
-    Subclasses answer requests by overriding `resolve`.
+    A context manager, so the socket and serving thread die with the test.
     """
 
     # Both live on `_current`, a `threading.local`, because ThreadingHTTPServer
-    # serves each connection in its own thread and gh opens several at once. Held
-    # on the server instead, one request's `parse_qs` and one `resolve`'s `Link`
-    # header land in the reply to another request.
+    # serves each connection in its own thread and gh opens several at once.
+    # State on the server would leak from one request into another's reply.
     @property
     def query(self) -> dict[str, list[str]]:
         """This thread's request's query string, parsed."""
@@ -229,14 +204,12 @@ class _LocalGitHub:
         self._current.response_headers = value
 
     def __init__(self, tmp_path: Path):
-        # The one place every real-gh fixture passes through, so this refusal is
-        # what keeps a darwin leg from reporting a TLS trust gap as a failure of
-        # the script under test.
+        # Every real-gh fixture passes through here, so a darwin leg never reports
+        # the TLS trust gap as a failure of the script under test.
         if sys.platform == "darwin":
             pytest.skip(DARWIN_GH_TLS_SKIP)
-        # A host with no gh runs none of these tests, and a script under test
-        # reads an absent gh as "no account" and takes its fallback — so an
-        # unskipped test would assert a fallback it never exercised.
+        # A script under test reads an absent gh as "no account" and takes its
+        # fallback, so without a skip the test would assert the wrong path.
         if shutil.which("gh") is None:
             pytest.skip(NO_GH_BINARY_SKIP)
         self.requests: list[tuple[str, str]] = []
@@ -253,10 +226,8 @@ class _LocalGitHub:
 
         self.host = f"localhost:{self._server.server_address[1]}"
         self.env: dict[str, str] = {
-            # An explicit PATH and a throwaway HOME: without them a child bash
-            # falls back to a default PATH and gh reads the developer's real
-            # ~/.config/gh, so the suite's behavior would depend on the host's
-            # login state instead of only on this server.
+            # Without an explicit PATH and a throwaway HOME, a child bash falls
+            # back to a default PATH and gh reads the developer's ~/.config/gh.
             "PATH": current_path(),
             "HOME": str(tmp_path / "home"),
             "GH_HOST": self.host,
@@ -268,18 +239,15 @@ class _LocalGitHub:
     def paged(self, path: str, items: list) -> list:
         """One page of `items`, plus the `Link` header that names the next one.
 
-        GitHub pages every list endpoint and advertises the next page in `Link`;
-        `gh api --paginate` follows that header. A server that answered every item
-        in one reply would let a caller that forgot `--paginate` pass this suite
-        while it truncates against the real GitHub.
+        `gh api --paginate` follows that header, so a caller that forgot
+        `--paginate` truncates here as it does against the real GitHub.
         """
         per_page = min(int(self.query.get("per_page", ["30"])[0]), 100)
         page = int(self.query.get("page", ["1"])[0])
         start = (page - 1) * per_page
         if start + per_page < len(items):
-            # The next page carries THIS request's whole query, not just the
-            # paging pair: a link that dropped the caller's filter would answer
-            # page 2 from a different row set.
+            # Carry THIS request's whole query. A link that dropped the caller's
+            # filter would answer page 2 from a different row set.
             params = {name: values[0] for name, values in self.query.items()}
             params |= {"per_page": str(per_page), "page": str(page + 1)}
             nxt = f"https://{self.host}{path}?{urlencode(params)}"
@@ -325,9 +293,8 @@ class _IssueCommentStore:
 
     def _init_comments(self) -> None:
         self.comments: list[dict] = []
-        # Every PATCH this server served, in order: GitHub sends an
-        # `issue_comment: edited` webhook for each one, so a test that wants to
-        # prove a run woke nobody counts the calls rather than reading bodies.
+        # Every PATCH served, in order. GitHub sends an `issue_comment: edited`
+        # webhook for each, so a test counts these to prove a run woke nobody.
         self.patched: list[int] = []
         self.fail_listings = False
         self._next_id = 1001
@@ -376,30 +343,11 @@ class _IssueCommentStore:
 
 
 class FakePRReviews(_LocalGitHub):
-    """A GitHub that answers the shared PR-review READ:
+    """A GitHub that answers the shared PR-review READ, over GraphQL and REST.
 
-      POST /api/graphql                              (lib/pr-reviews.bash's read)
-      GET  /api/v3/repos/{o}/{r}/pulls/{n}/reviews   (the REST reviews endpoint)
-
-    Real `gh api graphql --paginate` walks this server, so the pagination the
-    shared read depends on is EXERCISED rather than asserted as a flag. Two facts
-    make that real. The server serves `PAGE` reviews per page, so a caller that
-    reads page one alone sees a different PR than the one it was given. And it
-    REFUSES a query that binds no `after:` cursor at all, because such a query
-    can never read past page one — so a `REVIEWS_QUERY` that lost its
-    `$endCursor` reds every test here rather than only the paging one.
-
-    The cursor is read from the query's own `after:` argument, not from the
-    variables gh sends: taking the variable directly would page a client that
-    cannot page, because gh omits `endCursor` on the first request either way.
-
-    Page one of `reviews` is the OLDEST page, which is the whole reason the read
-    folds across pages: `add_review` appends, so the LAST review added is the one
-    a correct client answers from.
-
-    The REST endpoint answers from the same reviews, so a caller that went back
-    to reading REST is caught by the VERDICT it computes rather than by an
-    unhandled call — a 404 would name the regression for it.
+    It refuses a query that binds no `after:` cursor, because such a query never
+    reads past page one. It reads the cursor from that argument, not from gh's
+    variables: gh omits `endCursor` on the first request whether or not it is bound.
     """
 
     #: Reviews per page. One, so any PR carrying two reviews pages for real.
@@ -422,11 +370,10 @@ class FakePRReviews(_LocalGitHub):
         body: str = "## Review\n\nfindings…",
         submitted_at: str = "2026-07-01T00:00:00Z",
     ) -> None:
-        """One review of the PR. The server projects it into both API shapes.
+        """One review of the PR, projected into both API shapes.
 
         `login` is the BARE form. GraphQL returns an app bot's login without the
-        REST `[bot]` suffix, so the GraphQL nodes carry it as given and the REST
-        projection adds the suffix back, the way each surface really answers.
+        `[bot]` suffix that REST adds, so the REST projection adds it back.
         """
         self.reviews.append(
             {
@@ -508,25 +455,12 @@ class FakePRReviews(_LocalGitHub):
 
 
 class FakeReviewPoster(_LocalGitHub):
-    """A GitHub that answers the PR reviewer's posting surface:
-
-      POST /api/v3/repos/{o}/{r}/pulls/{n}/reviews   (the review, whole or summary)
-      GET  /api/v3/repos/{o}/{r}/pulls/{n}/reviews   (the degraded path's re-post read)
-      POST /api/v3/repos/{o}/{r}/pulls/{n}/comments  (one finding's own thread)
-      POST /api/v3/repos/{o}/{r}/issues/{n}/comments (the refused findings' text)
-      GET  /api/v3/repos/{o}/{r}/pulls/{n}/files     (the hold's anchor file)
-      POST /api/graphql                              (the hold's idempotence read)
+    """A GitHub that answers the PR reviewer's posting surface.
 
     The GET of reviews replays what this instance accepted, so a second run sees
-    the state the first left — which is what makes the re-post check testable end
-    to end rather than against a canned list.
-
-    The reviews API is ALL-OR-NOTHING, and its refusal is what
-    post-pr-review.sh's degraded path exists for — so `refuse_structured`
-    answers 422 to a review carrying `comments`, and `refuse_comment_paths`
-    answers 422 to one finding at a time. What the caller needs a REAL `gh` for
-    is that a 422 reaches it as a non-zero exit at all: a stubbed gh would be
-    the test's own belief on both sides of that.
+    the state the first left. The reviews API is ALL-OR-NOTHING, so
+    `refuse_structured` answers 422 to a review that carries `comments`.
+    `refuse_comment_paths` answers 422 to one finding at a time.
     """
 
     def __init__(self, tmp_path: Path, *, repo: str = "owner/repo", pr: int = 5):
@@ -540,8 +474,8 @@ class FakeReviewPoster(_LocalGitHub):
         # the hold links what landed and must still name the run log for the rest.
         self.refuse_salvage_parts: tuple[int, ...] = ()
         self.files = [{"filename": "src/first.py"}]
-        # Every accepted POST, in order — the order is the assertion that a
-        # lost finding's hold lands before the review that greens the gate.
+        # Every accepted POST, in order: a lost finding's hold must land before
+        # the review that greens the gate.
         self.posted: list[tuple[str, dict]] = []
         super().__init__(tmp_path)
 
@@ -562,8 +496,7 @@ class FakeReviewPoster(_LocalGitHub):
             return 201, {"id": len(self.posted)}
         issues = f"/api/v3/repos/{self.repo}/issues/{self.pr}/comments"
         if method == "POST" and path == issues:
-            # An issue comment carries no anchor, so the diff cannot refuse it —
-            # which is why the refused findings' text is salvaged here.
+            # An issue comment carries no anchor, so the diff cannot refuse it.
             # Keyed on the part the body names, not on call order: the poster
             # retries a refused part, so a counter would let the retry through.
             part = re.search(r"— part (?P<part>\d+)\.", body.get("body", ""))
@@ -617,17 +550,9 @@ class FakeReviewPoster(_LocalGitHub):
 class FakePrStatus(_IssueCommentStore, _LocalGitHub):
     """A GitHub holding one open PR, its check runs and its review threads.
 
-      GET  /api/v3/repos/{o}/{r}/pulls                      (the branch's open PR)
-      GET  /api/v3/repos/{o}/{r}/pulls/{n}                  (state, head, mergeability)
-      GET  /api/v3/repos/{o}/{r}/commits/{sha}/check-runs   (paged, 100 per page)
-      GET  /api/v3/repos/{o}/{r}/commits/{sha}/status       (the commit statuses)
-      POST /api/graphql                                     (the review threads, and
-                                                             the `gh pr view` read)
-
-    The check-runs endpoint pages exactly as GitHub does — 100 per page, with a
-    `total_count` — because reading only page one is the failure the caller under
-    test must not have: a busy PR carries hundreds of runs, so a truncated read
-    can report a red PR as green.
+    The check-runs endpoint pages as GitHub does, 100 per page with a
+    `total_count`, so a caller that reads only page one can report a red PR as
+    green and fail its test.
     """
 
     PAGE = 100
@@ -646,9 +571,8 @@ class FakePrStatus(_IssueCommentStore, _LocalGitHub):
         self.body = "a description"
         self.labels: tuple[str, ...] = ()
         self.mergeable_state = "clean"
-        # One entry per GraphQL operation served. The REST `requests` list cannot
-        # tell a `gh pr view` from a review-thread walk, since both are one POST
-        # to /api/graphql, and a test asserting no PR was read needs to.
+        # One entry per GraphQL operation served. `requests` cannot tell a
+        # `gh pr view` from a thread walk: both are one POST to /api/graphql.
         self.operations: list[str] = []
         self.check_runs: list[dict] = []
         # A required context may report as a commit STATUS rather than a check
@@ -782,12 +706,10 @@ class FakePrStatus(_IssueCommentStore, _LocalGitHub):
         }
 
     def _graphql(self, body: dict) -> tuple[int, object]:
-        """The review-thread walk, the open-PR listing, or the single-PR read
-        `gh pr view` builds.
+        """The review-thread walk, the open-PR listing, or the `gh pr view` read.
 
-        Routed on the operation NAME, parsed as GraphQL rather than matched as
-        text: gh names its own query, and answering the thread shape to a
-        `gh pr view` hands the caller a null field where a loud error belongs.
+        Routed on the operation NAME parsed from the query, so an operation
+        nothing models fails loudly instead of reading a null field.
         """
         document = parse(body.get("query", ""))
         operation = _operations(document)[0].name

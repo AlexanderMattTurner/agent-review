@@ -1,18 +1,14 @@
 """Behavioral tests for .github/scripts/decide-reusable-diff.sh.
 
 The gate decides whether a workflow's expensive job runs, and its always()
-reporter greens a skip — so every wrong `run=false` here is a required check that
-reports green having verified nothing. The cases below pin each way that can
-happen: a lost match, a scan that reads the wrong commits, a misconfiguration
-that can only ever skip, and a range the checkout cannot diff.
+reporter greens a skip, so a wrong `run=false` is a required check that verified
+nothing.
 
-The first three pin that a match survives a large `git` output. Matching with
-`git … | grep -q` under `set -o pipefail` does not: grep -q exits on its first
-hit and closes the pipe, the still-writing git is killed by SIGPIPE (exit 141),
-pipefail turns that into a non-zero pipeline, and the `&&` guard reads the MATCH
-as no-match. The fake `git` `exec cat`s a file that floods past the 64 KiB pipe
-buffer AFTER the match on line 1, so a piped implementation fails deterministically
-rather than only on a fast box.
+The first cases pin that a match survives a large `git` output. Under `set -o
+pipefail`, `git … | grep -q` does not: grep -q exits on its first hit, SIGPIPE
+kills git, and the MATCH reads as no-match. The fake `git` puts the match on line
+1 and then floods past the 64 KiB pipe buffer, so a piped implementation fails
+every time.
 """
 
 import os
@@ -32,16 +28,10 @@ FLOOD_LINES = 50_000
 
 
 def _fakegit_out(tmp_path: Path) -> None:
-    """A `git` stub that `exec cat`s the flood file for `log`/`diff` (so a
-    SIGPIPE-killed cat makes the git process exit non-zero, exactly as real git
-    does), and emits nothing for an unset stream.
-
-    `ls-files` reaches the REAL git by absolute path. The stub sits first on PATH,
-    so it answers for every process the script starts, and `shell-run-closure.py`
-    asks git which files the repo tracks — a question this fixture has no business
-    answering. Everything else keeps the catch-all `exit 0`, which is what lets
-    the fake `base`/`head` SHAs pass the script's own range checks.
-    """
+    """A `git` stub that `exec cat`s the flood file for `log`/`diff`, so a
+    SIGPIPE-killed cat exits non-zero as real git does. `ls-files` reaches the REAL
+    git, because `shell-run-closure.py` asks it which files are tracked. All else
+    exits 0, so the fake SHAs pass the script's range checks."""
     real_git = shutil.which("git")
     assert real_git, "the tests drive real git for everything the stub does not fake"
     git = tmp_path / "git"
@@ -316,11 +306,9 @@ def test_head_scope_ignores_keyword_in_an_earlier_pr_commit(tmp_path: Path) -> N
 
 
 def test_keyword_in_a_base_side_commit_does_not_fire(tmp_path: Path) -> None:
-    """A trigger keyword on a commit that is on the BASE branch but NOT in the PR
-    must not fire the gate. main advances past the fork point with a tagged commit
-    and a PR branched earlier inherits base.sha = that newer tip. A 3-dot
-    `git log A...B` (symmetric difference) scans that base-only title and fires a
-    costly job the PR never asked for; the 2-dot `A..B` range must not."""
+    """A keyword on a commit that is on the BASE branch but NOT in the PR must not
+    fire the gate. A 3-dot `git log A...B` scans that base-only title; the 2-dot
+    `A..B` range does not."""
     repo = tmp_path / "r"
     init_test_repo(repo)
     fork = _commit(repo, "seed", "seed", "base: fork point")
@@ -426,14 +414,11 @@ def test_push_range_gates_on_changed_paths(tmp_path: Path) -> None:
 
 
 def _merge_conflict_pr(repo: Path) -> tuple[str, str, str]:
-    """A PR that resolved a conflict by merging the live base into its branch.
+    """A PR that merged the live base into its branch.
 
-    Layout: fork point F on main; main advances F→M_OLD→M (M touches
-    .claude/hooks/); the PR branch forks at F, changes only a doc, then merges the
-    CURRENT main tip (M) back in. `origin` points at the repo itself with `main` at
-    M, so the script's re-anchor fetch resolves the live tip. Returns
-    (stale_base=M_OLD, live_main=M, head=the merge commit).
-    """
+    main advances F→M_OLD→M, and only M touches .claude/hooks/. The PR forks at F,
+    changes only a doc, then merges M. `origin` is the repo itself, so the script's
+    re-anchor fetch resolves M. Returns (stale_base=M_OLD, live_main=M, head)."""
     init_test_repo(repo)
     fork = _commit(repo, "seed", "s", "base: fork point")
     stale_base = _commit(repo, "m1", "1", "chore: main advances")
@@ -450,11 +435,9 @@ def _merge_conflict_pr(repo: Path) -> tuple[str, str, str]:
 
 
 def test_merge_commit_reanchors_to_live_base_and_skips(tmp_path: Path) -> None:
-    """The merge-conflict over-trigger regression. The PR's only real change is a
-    doc, but its head is a merge commit that pulled in main's newer commits
-    (touching .claude/hooks/). A stale webhook base.sha resolves the 3-dot
-    merge-base below those commits and misattributes them to the PR, firing every
-    path gate. Re-anchoring to the live base tip drops them from the range."""
+    """The PR's own change is a doc, but its head merged main's newer commits. A
+    stale webhook base.sha puts the merge-base below those commits and blames the
+    PR for them. Re-anchoring to the live base tip drops them from the range."""
     repo = tmp_path / "r"
     stale_base, _live, head = _merge_conflict_pr(repo)
     output = _run_realgit_out(
@@ -506,10 +489,8 @@ CLOSURE_MEMBER = "tests/_fake_gh.py"
 def test_pytest_targets_fire_on_a_helper_the_regex_does_not_name(
     tmp_path: Path,
 ) -> None:
-    """The whole point of the input: an edit to a file the target IMPORTS triggers
-    the gate even though no alternative of the regex names it. Non-vacuity — the
-    same diff with pytest-targets unset must NOT fire, which is the silent green
-    this input removes."""
+    """An edit to a file the target IMPORTS triggers the gate though the regex does
+    not name it. The same diff with pytest-targets unset must NOT fire."""
     diff = _flood(tmp_path / "diff.txt", CLOSURE_MEMBER)
     skipped = _run(tmp_path, PATHS_REGEX=r"^\.claude/", FAKE_DIFF_FILE=str(diff))
     assert "run=false" in skipped, skipped
@@ -559,20 +540,19 @@ def test_bad_pytest_target_fails_red(tmp_path: Path) -> None:
 
 
 SHELL_TARGET = ".github/scripts/run-hook-lifecycle.sh"
-# The lifecycle runs this through `.hooks/pre-push`, which names it only as
-# `"$git_root/.github/scripts/check-symlinks.sh"` — so the closure reaches it
-# through the token's path SUFFIX. hook-lifecycle.yaml's own paths-regex no
-# longer names it either, making it genuinely closure-only coverage.
+# `.hooks/pre-push` names this only as
+# `"$git_root/.github/scripts/check-symlinks.sh"`, so the closure reaches it
+# through the token's path SUFFIX. hook-lifecycle.yaml's paths-regex does not name
+# it.
 SHELL_CLOSURE_MEMBER = ".github/scripts/check-symlinks.sh"
 
 
 def test_shell_targets_fire_on_a_script_the_regex_does_not_name(
     tmp_path: Path,
 ) -> None:
-    """A file the entry point reaches triggers the gate even though no alternative
-    of the regex names it. Non-vacuity — the same diff with shell-targets unset
-    must NOT fire, which is the silent green this input removes. The member is
-    also reached only through a token suffix, so a whole-token match fails here."""
+    """A file the entry point reaches triggers the gate though the regex does not
+    name it. The same diff with shell-targets unset must NOT fire. A whole-token
+    match fails here, because only a token suffix reaches the member."""
     diff = _flood(tmp_path / "diff.txt", SHELL_CLOSURE_MEMBER)
     skipped = _run(tmp_path, PATHS_REGEX="^docs/", FAKE_DIFF_FILE=str(diff))
     assert "run=false" in skipped, skipped

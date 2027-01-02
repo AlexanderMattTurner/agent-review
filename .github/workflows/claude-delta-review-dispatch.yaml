@@ -1,27 +1,15 @@
 name: Claude accumulated-review dispatch
 
-# Ask for the ACCUMULATED review of a pull request as soon as its checks finish.
+# `check_suite` does not fire for suites GitHub Actions created; `workflow_run` does.
 #
-# The dispatcher's readiness test is "every check on the live head concluded
-# successfully", so the event that can make it true is another check workflow
-# finishing. `check_suite` does not fire for suites GitHub Actions created;
-# `workflow_run` does. THE SWEEP STAYS as the backstop (it alone reacts to a thread resolved with no push), and a fault that reds
-# this run reds the next sweep too, which ci-failure-notify.yaml watches.
-#
-# SECURITY — `workflow_run` runs the DEFAULT branch's copy of this file with the
-# base repository's GITHUB_TOKEN, and no pull request code is checked out or
-# executed. The job reads state through the API and can only start a workflow run
-# or post the give-up notice. Least privilege is the sweep's without approval.
 
-# The dangerous-triggers finding targets a workflow that checks out or runs the
-# triggering ref's code with write credentials. This one checks out the default
-# branch credential-less and executes nothing from the pull request.
+# SECURITY — `workflow_run` runs with the base repository's GITHUB_TOKEN. This one checks
+# out the default branch credential-less and executes nothing from the pull request.
 on: # zizmor: ignore[dangerous-triggers]
   workflow_run:
     types: [completed]
-    # Every workflow whose check can be the last one to go green; the gate is
-    # excluded by the dispatcher. The list is BEST-EFFORT: a missing name costs the
-    # old wait, and readiness is the dispatcher's question.
+    # Every workflow whose check can be the last one to go green. A missing name only
+    # delays the read until the sweep.
     workflows:
       - Auto-resolve merge conflicts
       - Claude reviewers
@@ -38,8 +26,8 @@ on: # zizmor: ignore[dangerous-triggers]
       - Validate config
       - pre-commit
       - zizmor
-  # `workflow_run` runs only the default branch's copy of this file, so this leg
-  # cannot fire on the pull request that adds it. Dispatch is how it is exercised.
+  # `workflow_run` runs only the default branch's copy of this file, so a dispatch is the
+  # way to test a change to it.
   workflow_dispatch:
     inputs:
       sha:
@@ -47,8 +35,7 @@ on: # zizmor: ignore[dangerous-triggers]
         required: true
         type: string
 
-# Keyed per head, and CANCELLING: the survivor is the latest and reads the
-# fullest rollup, and a duplicate dispatch costs a queued job, not a read.
+# CANCELLING is safe: the survivor reads the fullest rollup.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha || inputs.sha }}
   cancel-in-progress: true
@@ -58,9 +45,8 @@ permissions: {}
 jobs:
   dispatch:
     name: Ask for the accumulated review of every PR headed by this commit
-    # Only a successful pull request run can make a pull request ready. Naming the
-    # two pull request events also cuts re-entry: the read this job starts is a
-    # `workflow_dispatch`, whose completion this test refuses.
+    # The read this job starts is a `workflow_dispatch`, whose completion this test refuses,
+    # so the job never re-enters itself.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -76,8 +62,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      # A pull request run reports the PULL REQUEST's head here, not the
-      # ephemeral merge commit, which is what makes the association resolve.
+      # The PULL REQUEST's head, not the ephemeral merge commit.
       SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
       # Naming the reviewer workflow turns the accumulated read on, as in the sweep.
       REVIEW_WORKFLOW: claude-review.yaml

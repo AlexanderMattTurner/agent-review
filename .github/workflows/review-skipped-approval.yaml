@@ -1,23 +1,10 @@
 name: Reviewer skip routing (reusable)
 
-# Decide whether the automated reviewer skips a pull request, and when it does,
-# post the approval and the gate verdict that keep it from stranding. The
-# caller negates `skip` to gate its own review job, so every pull request is
-# reviewed or approved, never neither and never both.
-#
-# ── The skip class ────────────────────────────────────────────────────────────
-#
-# A bot author, a same-repo head, not a draft, an event a bot fired, and every
-# commit bot-authored and signed by GitHub (classify-review-skip.sh). Every field
-# is one the pull request cannot choose, because a skipped pull request is
-# APPROVED unread; the TITLE is not such a field.
-#
-# ── Trust model ───────────────────────────────────────────────────────────────
-#
-# The caller fires on `pull_request_target`, so these jobs hold the base
-# repository's secrets. No PR-authored code runs: the scripts come from the
-# reviewer clone, the caller's severity SSOT is read off its DEFAULT BRANCH, and
-# the pull request is read only through the API.
+# Decide whether the automated reviewer skips a pull request, and when it does, post the
+# approval and the gate verdict. The caller negates `skip` to gate its own review job.
+# SECURITY — the caller fires on `pull_request_target`, so these jobs hold the base repository's
+# secrets. No PR-authored code runs. A skipped pull request is APPROVED unread, so every field
+# of the skip class is one the pull request cannot choose.
 
 on:
   workflow_call:

@@ -1,40 +1,17 @@
 #!/usr/bin/env bash
 #
-# The review merge gate, as ONE stateless predicate: a pull request is clear to
-# merge when
-#   (a) the automated reviewer has read it at least once, or owes it no read at
-#       all, AND
-#   (b) no reviewer-rooted review thread that still holds (REVIEW_THREAD_CLEARED
-#       in lib/review-threads.bash) carries a merge-gating finding, AND
+# The review merge gate: a pull request is clear to merge when
+#   (a) the reviewer has read it at least once, or owes it no read, AND
+#   (b) no reviewer thread that still holds carries a merge-gating finding, AND
 #   (c) no push after the covered head is still owed an accumulated read, AND
-#   (d) no read fell short — files went unread, findings could not be posted as
-#       threads, or the read was withheld — unless a later complete read made up
-#       for it, or somebody replied to the hold thread and resolved it.
+#   (d) no read fell short, unless a complete read or an answered hold made up for it.
 #
-# PROBLEM CLASS — auto-merge landing a pull request past the reviewer. The cheap
-# checks finish in about ninety seconds while a model review takes minutes.
+# PROBLEM CLASS — auto-merge landing a pull request past the reviewer.
 #
-# Clause (a) is PR-SCOPED, not head-scoped: the reviewer does not read every
-# push, so a head-scoped clause would hold a reviewed pull request forever.
-# Clause (c) says OUT LOUD when the head is past the commit the last read covered, from the
-# coverage stamp, while an accumulated read is still owed; it is OFF when no delta budget is configured. A DISMISSED review
-# counts as a read: a hold sweeper dismisses CHANGES_REQUESTED to clear a hold,
-# and a dismissal moves no thread. The SKIP SET (lib/review-skip-set.bash) is
-# clause (a)'s complement; clause (b) still runs for it. Clause (d) derives from
-# the summary review's markers, never the hold thread, so a failed raise holds.
-#
-# WHICH THREADS GATE comes from the SEVERITY_CONFIG the CONSUMER passes.
-#
-# Two modes, one predicate:
-#   * REPORT_SHA set — post the verdict as a COMMIT STATUS under GATE_CONTEXT on
-#     that sha, and exit 0 whatever the verdict. The status is the output.
-#   * REPORT_SHA unset — exit 0 when green, 1 otherwise. The merge queue leg
-#     uses this: the job's own conclusion IS the report there.
-#
-# A STATUS, not a check run: a check run POSTed for a bare sha lands in a suite
-# with no `pull_requests`, so the required context waits forever. GATE_UNREPORTED
-# set skips the predicate and posts RED on REPORT_SHA. Can't-verify is RED: an
-# exhausted retry ladder propagates as a non-zero exit (set -e).
+# With REPORT_SHA set, this posts a COMMIT STATUS under GATE_CONTEXT and exits 0 whatever
+# the verdict. A check run on a bare sha has no `pull_requests`, so a required context
+# waits forever. With REPORT_SHA unset it exits 0 when green and 1 otherwise. A read that
+# fails exits non-zero.
 #
 # Env: GH_TOKEN, GH_REPO (owner/name), PR, GATE_CONTEXT, SEVERITY_CONFIG.
 # Optional: REPORT_SHA, RUN_URL, GATE_UNREPORTED, UNREVIEWED_STATE (pending or
@@ -59,22 +36,18 @@ source "$SCRIPT_DIR/lib/review-skip-set.bash"
   echo "missing $SEVERITY_CONFIG — the gate cannot know which severities gate; failing closed" >&2
   exit 1
 }
-# MUST stay byte-identical to the consumer's required-check context, so it comes
-# from the SSOT; a caller may still override it for a second gate of its own.
+# MUST stay byte-identical to the consumer's required-check context.
 GATE_CONTEXT="${GATE_CONTEXT:-$(jq -er '.gate_context' "$SEVERITY_CONFIG")}"
 : "${GATE_CONTEXT:?no gate_context in $SEVERITY_CONFIG and none passed}"
 
-# The reviewer posts as github-actions[bot]; a consumer whose reviewer runs under
-# a GitHub App or a PAT passes REVIEWER_LOGIN; leave it unset there and this gate reads zero
-# reviews and holds every pull request. ONE login, not a set: no other bot
-# stamps this reviewer's severity markers.
+# A consumer whose reviewer runs under a GitHub App or a PAT passes REVIEWER_LOGIN. Without it
+# this gate reads zero reviews and holds every pull request.
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN:-github-actions}"
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN_BARE%'[bot]'}"
 export REVIEWER_LOGIN_BARE
 
-# GitHub caps a status description at 140 characters and REJECTS any non-BMP code
-# point, which would hang the pull request at "Expected". A red reason names
-# paths, so an emoji in a filename is dropped here. The log keeps the full reason.
+# GitHub caps a status description at 140 characters and REJECTS any non-BMP code point, such
+# as an emoji in a filename.
 post_verdict() {
   local state="$1" description="$2"
   local stripped
@@ -93,8 +66,7 @@ post_verdict() {
     -f "target_url=${RUN_URL:-}" >/dev/null
 }
 
-# GATE_UNREPORTED mode: the evaluation never reached its POST, so report red
-# rather than leave a REQUIRED context at "Expected" with nothing to act on.
+# The evaluation never reached its POST, and a REQUIRED context must not stay at "Expected".
 if [[ -n "${GATE_UNREPORTED:-}" ]]; then
   : "${REPORT_SHA:?REPORT_SHA required to report an unevaluated gate}"
   post_verdict failure \
@@ -106,10 +78,8 @@ fi
 owner="${GH_REPO%%/*}"
 name="${GH_REPO##*/}"
 
-# Clause (c): rewrite a green verdict when the LIVE head is past what any review
-# covered. It reads the LIVE head, not REPORT_SHA: the merge-queue leg does not set it, and a
-# sweep may have read it a minute ago. A head this cannot read leaves the verdict alone: a can't-verify must
-# not invent a hold, and the reviewed-at fact is already true.
+# Clause (c) reads the LIVE head, not REPORT_SHA, which the merge-queue leg does not set. An
+# unreadable head leaves the verdict alone: it must not invent a hold.
 uncovered_verdict() {
   resolve_delta_review_budget
   [[ -n "$MAX_DELTA_REVIEWS_PER_PR" ]] || return 0
@@ -131,14 +101,12 @@ uncovered_verdict() {
   fi
 }
 
-# Clause (d): prints why a read that fell short still holds the merge, or nothing.
-# INVARIANT — this is the refusal that keeps unread code from merging. Only a
-# later complete read or shortfall_hold_overridden lifts it. A withheld read has
-# no hold thread, so only the read a trusted person opts it into lifts that one.
+# Clause (d). INVARIANT — this refusal keeps unread code from merging. A withheld read has no
+# hold thread, so only a later complete read lifts it.
 shortfall_hold_reason() {
   local shortfall kinds since latest overridden what=""
-  # Each read states its own status: a command substitution clears `set -e`, and a
-  # failure read as "no shortfall" would green the gate over unread code.
+  # Each read states its own status: a command substitution clears `set -e`, and a failure
+  # read as "no shortfall" would green the gate.
   shortfall="$(review_shortfalls <<<"$reviews")" || return 1
   [[ -n "$shortfall" ]] || return 0
   kinds="$(jq -r '.kinds | join(" ")' <<<"$shortfall")" || return 1
@@ -157,8 +125,7 @@ shortfall_hold_reason() {
 }
 
 reviews="$(reviewer_reviews_ndjson "$owner" "$name" "$PR")"
-# Clause (a). `read_owed` false still runs clause (b): a skipped pull request can
-# carry a finding thread, since the degraded path posts comments before its review.
+# A skipped pull request still runs clause (b): it can carry a finding thread.
 read_owed=false
 if [[ -z "$reviews" ]] && ! pr_review_is_skipped "$owner" "$name" "$PR"; then
   read_owed=true
@@ -198,18 +165,14 @@ fi
 
 case "$verdict" in
 green) state=success ;;
-# A head nobody has read is reported exactly like a pull request nobody has read:
-# the same "nothing looked at this" fact, and the same consumer-chosen state.
 uncovered)
   case "${UNREVIEWED_STATE:-pending}" in
   pending | failure) state="${UNREVIEWED_STATE:-pending}" ;;
   *) state=failure ;;
   esac
   ;;
-# The state for "nothing has read this yet" is the consumer's call; both block.
 unreviewed)
-  # ALLOWLISTED, never spliced: this state must never be `success`. Anything else
-  # fails CLOSED to `failure`.
+  # ALLOWLISTED, never spliced: this state must never be `success`.
   case "${UNREVIEWED_STATE:-pending}" in
   pending | failure) state="${UNREVIEWED_STATE:-pending}" ;;
   *)

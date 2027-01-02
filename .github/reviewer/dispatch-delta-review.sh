@@ -1,28 +1,17 @@
 #!/usr/bin/env bash
 # kcov-exclude: a behavioral suite runs it as `bash <script>`, so no run is traced.
-# Ask for the ACCUMULATED review of the pushes a pull request has collected since
-# the head its last review covered — and ask only when the pull request is
-# otherwise ready to merge. A sweep calls this per open pull request; it starts a
-# `workflow_dispatch` run of the caller's reviewer workflow, or explains why not.
+# Ask for one ACCUMULATED review of the pushes since the head that the last review
+# covered, once the pull request is otherwise ready to merge. A sweep calls this per
+# open pull request.
 #
-# PROBLEM CLASS — a reviewer that reads once and a branch that keeps moving. The
-# reads are BATCHED: one read of everything since the covered head, once the pull
-# request stops moving. READINESS defines "stops moving":
-#   * every check and status on the live head has concluded successfully, EXCEPT
-#     the review gate itself — waiting for the gate would deadlock, because the
-#     gate is red precisely while this read is owed;
-#   * no unresolved reviewer thread still holds the merge — those name work the
-#     author has yet to push, so reading now would read a head about to change;
-#   * the pull request is open and not a draft.
-# This script is the cheap filter, not the lock: the review job's concurrency group
-# and its owed-review re-check turn a duplicate dispatch into a queued job.
+# PROBLEM CLASS — a reviewer that reads once and a branch that keeps moving.
 #
-# BOUNDING a read that keeps failing attributes runs by the caller's `run-name:`,
-# which must END with `PR <number>` (RUN_NAME_MATCH overrides the suffix). The suffix is
-# matched exactly, so PR 1 never claims PR 12's runs. A run-name without it gets no bound,
-# so a failing read is re-dispatched each sweep. Hitting
-# the bound POSTS a stamped notice that ENDS the accumulated read, then re-posts
-# the gate verdict.
+# This is not the lock: the review job's concurrency group and its owed-review
+# re-check handle a duplicate dispatch.
+#
+# The bound on failing reads finds runs by the caller's `run-name:`, which must END
+# with `PR <number>` (RUN_NAME_MATCH overrides the suffix). Without that suffix a
+# failing read is re-dispatched each sweep.
 #
 # Env: GH_TOKEN, GH_REPO (owner/name), PR, REVIEW_WORKFLOW (the caller's workflow
 # file name), SEVERITY_CONFIG.
@@ -49,7 +38,7 @@ name="${GH_REPO##*/}"
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN:-github-actions}"
 REVIEWER_LOGIN_BARE="${REVIEWER_LOGIN_BARE%'[bot]'}"
 export REVIEWER_LOGIN_BARE
-# The one check whose red state must NOT hold this dispatch back.
+# The gate is red while this read is owed, so waiting for it would deadlock.
 GATE_CONTEXT="${GATE_CONTEXT:-$(jq -er '.gate_context' "$SEVERITY_CONFIG")}"
 MAX_FAILED_DELTA_RUNS="${MAX_FAILED_DELTA_RUNS:-2}"
 
@@ -92,9 +81,8 @@ gating_count="$(jq 'length' <<<"$gating")"
 [[ "$gating_count" -eq 0 ]] ||
   skip "${gating_count} unresolved reviewer finding(s) still hold it — the author has work to push"
 
-# Readiness: the NEWEST run of each check must have COMPLETED without blocking a
-# merge, and each status must be SUCCESS. An unstarted run (gh exports Go's zero
-# time) sorts newest; a check no workflow produced is never merged with a same-named one.
+# Readiness reads the NEWEST run of each check. An unstarted run (gh exports Go's zero
+# time) sorts newest. A check no workflow produced is never merged with a same-named one.
 not_ready="$(jq -r --arg gate "$GATE_CONTEXT" '
   [ .statusCheckRollup[]?
     | select((.name // .context // "") != $gate) ]
@@ -115,9 +103,7 @@ not_ready="$(jq -r --arg gate "$GATE_CONTEXT" '
   | unique | join(", ")' <<<"$pr_json")"
 [[ -z "$not_ready" ]] || skip "it is not ready to merge yet (${not_ready})"
 
-# Count the failed runs started after the covered review, over EVERY page: a
-# newest-page count resets once newer dispatches push them off. `created` bounds
-# the walk to the same window. `%3E%3D` is `>=`.
+# EVERY page: newer dispatches push failed runs off the first one. `%3E%3D` is `>=`.
 match="${RUN_NAME_MATCH:-PR ${PR}}"
 failed="$(retry_stdout gh api --paginate \
   "repos/${GH_REPO}/actions/workflows/${REVIEW_WORKFLOW}/runs?event=workflow_dispatch&per_page=100&created=%3E%3D${covered_at}" \
@@ -127,9 +113,8 @@ failed="$(retry_stdout gh api --paginate \
         | select(.status == \"completed\" and .conclusion != \"success\")
         | .id" | wc -l | tr -d '[:space:]')"
 if [[ "$failed" -ge "$MAX_FAILED_DELTA_RUNS" ]]; then
-  # Giving up must stamp something, or the gate waits forever. The stamp keeps the
-  # OLD covered head and marks the read ABANDONED. Coverage is re-read first. That
-  # narrows the race with a read that landed meanwhile; it does not close it.
+  # The stamp keeps the OLD covered head and marks the read ABANDONED, or the gate waits
+  # forever. Reading coverage first narrows the race with a read that landed meanwhile.
   fresh="$(reviewer_reviews_ndjson "$owner" "$name" "$PR")"
   [[ "$(coverage_of_reviews <<<"$fresh" | jq -r '.head // ""')" == "$covered" ]] ||
     skip "a review landed while this was deciding, so the read it was about to abandon is done"
@@ -140,8 +125,7 @@ if [[ "$failed" -ge "$MAX_FAILED_DELTA_RUNS" ]]; then
   )"
   retry gh api -X POST "repos/${GH_REPO}/pulls/${PR}/reviews" \
     -f "event=COMMENT" -f "body=${body}" >/dev/null
-  # A review posted with the workflow GITHUB_TOKEN starts no workflow run, so
-  # re-evaluate the gate here.
+  # A review posted with GITHUB_TOKEN starts no workflow run, so re-evaluate the gate here.
   PR="$PR" REPORT_SHA="$head_sha" SEVERITY_CONFIG="$SEVERITY_CONFIG" \
     bash "$_SCRIPT_DIR/review-findings-gate.sh"
   skip "${failed} accumulated read(s) of it have failed since the last review — said so on the pull request and ended the read; fix the reviewer rather than re-running it"

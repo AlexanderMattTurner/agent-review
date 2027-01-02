@@ -1,8 +1,8 @@
-"""Tests for .claude/hooks/safe-launch.sh — the resilient PreToolUse launcher.
+"""Tests for .claude/hooks/safe-launch.sh, the resilient PreToolUse launcher.
 
-Focus: the fast path runs the target THROUGH its interpreter, so a target that
-lost its +x bit still runs the guard (a bare `exec "$target"` would exit 126,
-which Claude Code treats as non-blocking → the guarded tool runs unchecked).
+The fast path runs the target THROUGH its interpreter. A bare `exec "$target"`
+without the +x bit exits 126, which Claude Code treats as non-blocking, so the
+guarded tool would run unchecked.
 """
 
 import json
@@ -28,9 +28,7 @@ def _run(target: Path, project: Path, payload: dict) -> subprocess.CompletedProc
 
 
 def test_valid_target_without_exec_bit_still_runs(tmp_path: Path) -> None:
-    """A syntactically-valid target with its +x bit stripped must still run — via
-    `exec bash "$target"`. RED without the interpreter-explicit exec: the bare
-    `exec "$target"` fails 126 and the target never runs."""
+    """A valid target with its +x bit stripped must still run."""
     sentinel = tmp_path / "ran"
     target = tmp_path / "hook.sh"
     target.write_text(f'#!/bin/bash\necho ran > "{sentinel}"\nexit 0\n')
@@ -60,9 +58,8 @@ def test_broken_syntax_target_degrades_to_ask(tmp_path: Path) -> None:
 
 
 def test_missing_target_fails_closed_with_ask(tmp_path: Path) -> None:
-    """A missing/misconfigured target hook must fail CLOSED: emit an 'ask' verdict
-    and exit 0. RED before the fix: the old path did `exit 1`, which Claude Code
-    treats as non-blocking → the guarded tool runs UNGUARDED (fail OPEN)."""
+    """A missing target hook must fail CLOSED: emit an 'ask' verdict and exit 0.
+    Claude Code treats `exit 1` as non-blocking, so the tool would run UNGUARDED."""
     missing = tmp_path / "does-not-exist.sh"
     result = _run(
         missing, tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Bash"}

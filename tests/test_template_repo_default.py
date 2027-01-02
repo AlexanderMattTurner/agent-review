@@ -1,22 +1,8 @@
-"""Every workflow that reaches the template repo must name the same owner.
+"""Every workflow that reaches the template repo must name the same fallback owner.
 
-`TEMPLATE_REPO` is declared once per workflow that crosses the repo boundary —
-template-sync clones the template, phone-home files an issue on it. Each
-declaration carries its own fallback owner, and a fallback naming an account
-that does not host the template fails in the quietest way available: the sync
-clones nothing new, or phone-home posts a downstream repo's lessons into the
-void. No error, no red check, just a workflow that has stopped doing its job.
-
-Two downstream repos were already patched by hand to the right owner, which is
-what a defect that cannot announce itself looks like from the outside.
-
-This iterates the declarations rather than naming them, so a workflow added
-later is covered without an edit here.
-
-A single source for the fallback is not available: GitHub Actions shares no
-environment across workflow files, so each one that crosses the repo boundary
-must carry the literal itself. `vars.TEMPLATE_SYNC_ORG` is the real override a
-fork sets once; the literal is only what a repo gets when nobody sets it.
+A wrong fallback in `TEMPLATE_REPO` fails silently: the sync or phone-home stops
+doing its job with no error. GitHub Actions shares no environment across workflow
+files, so each must carry the literal.
 """
 
 import re
@@ -27,9 +13,7 @@ from tests._helpers import REPO_ROOT
 
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
-# The account that actually hosts this template. The `vars.TEMPLATE_SYNC_ORG`
-# override still redirects a fork; this is only what a repo gets when nobody
-# sets that variable.
+# The account that hosts this template; `vars.TEMPLATE_SYNC_ORG` overrides it.
 EXPECTED_OWNER = "AlexanderMattTurner"
 
 DECLARATION = re.compile(
@@ -48,9 +32,7 @@ def _declarations() -> list[tuple[str, str, str]]:
 
 
 def test_the_declarations_are_still_here():
-    # Without this the parametrized test below silently covers nothing: a
-    # renamed variable or a changed quoting style would empty the list and every
-    # case would pass by never running.
+    # An empty list would make the parametrized test below pass by never running.
     names = {name for name, _, _ in _declarations()}
     assert {"phone-home.yaml"} <= names, (
         f"TEMPLATE_REPO declarations found in {names or 'no workflow'}"

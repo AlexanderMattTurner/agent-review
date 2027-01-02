@@ -1,12 +1,9 @@
 name: Review gate (context)
 
-# Registers the required-check CONTEXT name, and nothing else.
-#
-# The gate's verdict is a COMMIT STATUS, which has no job to carry the
-# required-check marker, so this job carries the name. It cannot be the job
-# that posts the status: that job's green check run would satisfy the context
-# over a RED status. `merge_group` never fires here, since this repo has no merge
-# queue; a consumer with one gets the predicate evaluated on the queue's sha.
+# Registers the required-check CONTEXT name, and nothing else. The gate's verdict is a COMMIT
+# STATUS, which has no job to carry the required-check marker. The job that posts the status
+# cannot carry it: that job's green check run would satisfy the context over a RED status.
+# `merge_group` never fires here, since this repo has no merge queue.
 
 on:
   merge_group:
@@ -26,10 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The DEFAULT BRANCH, never the queued commit, which carries pull-request code.
+          # The DEFAULT BRANCH: the queued commit carries pull-request code.
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          # Every file review-findings-gate.sh sources or reads.
           sparse-checkout: |
             .github/reviewer/merge-group-gate.sh
             .github/reviewer/merge-group-prs.sh
@@ -52,7 +48,5 @@ jobs:
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           # The BASE BRANCH, never merge_group.base_sha (the previous queue entry).
           MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
-          # No MAX_DELTA_REVIEWS_PER_PR: the gate reads it from the severity config.
           SEVERITY_CONFIG: config/review-severities.json
-        # One evaluation per pull request in the batch; red on any red one.
         run: bash .github/reviewer/merge-group-gate.sh

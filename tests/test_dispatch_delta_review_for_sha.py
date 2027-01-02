@@ -1,12 +1,8 @@
-"""The event path into the accumulated read.
+"""The event path into the accumulated read: `check_suite: completed` asks for it
+as soon as a head's checks finish, ahead of the twice-hourly sweep.
 
-`check_suite: completed` fires the moment a head's checks finish, which is the
-same condition `dispatch-delta-review.sh` waits for, so this script is what turns
-that event into the read the twice-hourly sweep would otherwise ask for up to
-half an hour later.
-
-What it decides is WHICH pull requests a commit's event covers. Every readiness
-question stays in the dispatcher, so that is the only contract observed here.
+The script decides only WHICH pull requests a commit's event covers. Every
+readiness question stays in `dispatch-delta-review.sh`.
 """
 
 import json
@@ -50,12 +46,8 @@ def run_dispatch(
     """Run the real script against `pulls`; return the process and one
     `<PR> <SEVERITY_CONFIG basename>` line per dispatcher call, in call order.
 
-    The dispatcher is a recording stand-in: it would spend real API calls and
-    start a real review, and its own readiness contract has its own suite. `gh`
-    is stubbed because the association read is a live API call, and it answers
-    only `gh api`, so a script that grew a second kind of call comes back empty
-    rather than silently satisfied.
-    """
+    The dispatcher is a recording stand-in, and the `gh` stub answers only
+    `gh api`, so a second kind of call comes back empty."""
     sandbox = tmp_path / "scripts"
     sandbox.mkdir()
     shutil.copy(SCRIPT, sandbox / SCRIPT.name)
@@ -125,14 +117,11 @@ def test_every_pull_request_on_one_head_gets_its_own_read(tmp_path: Path) -> Non
 def test_a_pull_request_the_sweep_would_skip_is_skipped_here(
     tmp_path: Path, pull: dict
 ) -> None:
-    """The event path must select exactly what the sweep selects, or the two
-    callers disagree about which pull requests the reviewer reads.
+    """The event path must select exactly what the sweep selects.
 
-    The head test is the one this endpoint forces: GitHub keeps a commit
-    associated with its pull request for that request's whole life, so a push
-    leaves this event naming a head nobody is on. Reading it would spend the one
-    accumulated read on code already superseded.
-    """
+    GitHub keeps a commit associated with its pull request after later pushes, so
+    this event can name a superseded head. Reading that would waste the one
+    accumulated read."""
     res, calls = run_dispatch(tmp_path, [pull])
     assert res.returncode == 0, res.stderr
     assert calls == []

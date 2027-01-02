@@ -1,7 +1,6 @@
 """Shared helpers used by multiple test modules.
 
-Lives in a regular module (not `conftest.py`) so it can be imported directly
-without manipulating `sys.path` or relying on the conftest plugin loader.
+A regular module, not `conftest.py`, so tests can import it directly.
 """
 
 import os
@@ -16,8 +15,7 @@ from pathlib import Path
 
 def _repo_root() -> Path:
     """Repo root from git itself, anchored at this file's directory (not the
-    caller's cwd), so moving test files can never silently repoint it the way
-    depth-based parent-walking does."""
+    caller's cwd)."""
     toplevel = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=Path(__file__).parent,
@@ -128,16 +126,12 @@ def copy_script_to(script_name: str, dest_dir: Path) -> Path:
 
 
 def load_script_module(name: str, path: Path) -> types.ModuleType:
-    """Import the script at PATH under module NAME so its functions can be driven
-    in-process, whatever its filename — a hyphenated `.github/reviewer/*.py` is
-    not a legal import name. Naming the loader explicitly (rather than deriving
-    one from the path) is what makes the spec unconditional, so the caller gets a
-    module or an exception, never a silently half-built one."""
+    """Import the script at PATH under module NAME, so a test can drive its
+    functions in-process. A hyphenated filename is not a legal import name."""
     loader = SourceFileLoader(name, str(path))
     spec = importlib_util.spec_from_loader(loader.name, loader)
-    # A SourceFileLoader always yields a spec; None means the import machinery
-    # refused this path, and executing nothing would hand back an empty module
-    # whose missing attributes surface much later as a confusing AttributeError.
+    # None means the import machinery refused this path. Executing nothing would
+    # hand back an empty module that fails later with an AttributeError.
     if spec is None:
         raise ImportError(f"no module spec for {path}")
     module = importlib_util.module_from_spec(spec)
@@ -166,10 +160,8 @@ def current_path() -> str:
 
 
 def reviewer_marker(name: str) -> str:
-    """A marker string as the bash side binds it: pr-reviews.bash sources
-    review-markers.bash, which reads the one table in lib/shared-names.json. Read
-    through bash rather than copied here, so a rename reds the tests that assert on
-    the marker instead of silently splitting them from it."""
+    """A marker string as the bash side binds it. Read through bash rather than
+    copied here, so a rename fails the tests that assert on the marker."""
     lib = REPO_ROOT / ".github" / "reviewer" / "lib" / "pr-reviews.bash"
     proc = subprocess.run(
         ["bash", "-c", 'source "$1"; printf %s "${!2}"', "_", str(lib), name],

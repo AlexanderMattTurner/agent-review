@@ -1,11 +1,9 @@
 """End-to-end tests for .claude/hooks/bullshit-check.mjs.
 
 Each test drives the real hook as a subprocess through the command
-`.claude/settings.json` wires, under each event that command is wired to, and
-asserts the observable outcome: the additionalContext JSON on stdout carrying
-the event's own name, or silence, plus the state file the run leaves behind. The
-in-process cases live in tests/bullshit-check.test.mjs; only this can tell a
-hook that works in isolation from one whose launch line never fires it.
+`.claude/settings.json` wires, under each event that command is wired to. The
+in-process cases live in tests/bullshit-check.test.mjs; only this catches a
+launch line that never fires the hook.
 """
 
 import json
@@ -26,12 +24,11 @@ SETTINGS = REPO_ROOT / ".claude" / "settings.json"
 # it wakes nothing that was idle.
 EVENTS = ["PostToolUse", "UserPromptSubmit"]
 
-# Asks the hook's OWN exports which session to use and where its moments fall,
-# so the arithmetic is never re-derived here. The id's segment 0 moment sits in
-# the first half of the segment, which leaves a spawned hook slack to read its
-# own clock, and its segment 2 moment sits at least ten seconds in, so a run can
-# land before it. SEGMENT_MS divides the hash, so a hardcoded id's margins would
-# move whenever that constant does.
+# Asks the hook's OWN exports which session to use and where its moments fall.
+# The id's segment 0 moment sits in the first half of the segment, so a spawned
+# hook has slack to read its own clock. Its segment 2 moment sits at least ten
+# seconds in, so a run can land before it. No id is hardcoded, because a new
+# SEGMENT_MS would move its margins.
 _SESSION_JS = """
 import { SEGMENT_MS, offsetMs } from "%s";
 let n = 0;

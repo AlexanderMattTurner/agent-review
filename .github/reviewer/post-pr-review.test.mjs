@@ -1,10 +1,5 @@
 // Behavior tests for post-pr-review.mjs: run the real script over a temp
-// PR_INPUT_DIR (diff.txt + review.json) and assert on the reviews-API payload it
-// emits — anchor validation, suggested-edit rendering, the nit spill path, the
-// synthetic anchor for un-anchorable gating findings, the SKIP paths, and the
-// fail-loud path (a crashed reviewer that wrote no review.json exits non-zero).
-// Drives the script as a subprocess (its real entry point), never re-implements
-// its logic.
+// PR_INPUT_DIR (diff.txt + review.json) and assert on the payload it emits.
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -255,12 +250,11 @@ describe("post-pr-review: anchored inline comments", () => {
 });
 
 describe("post-pr-review: diff-view anchor remap", () => {
-  // In DIFF the physical lines of diff.txt are: 1-5 headers/hunk, then content:
+  // In DIFF the content lines of diff.txt are:
   //   6 ` const a = 1;` (ctx, new 1)   7 `-const b = 2;` (old 2)
   //   8 `+const b = 3;` (new 2)        9 `+const c = 4;` (new 3)
   //   10 ` const d = 5;` (new 4)       11 ` const e = 6;` (new 5)
-  // Views 6-11 never collide with the commentable new-file lines 1-5, so a
-  // finding carrying a view number is unambiguously un-anchorable pre-remap.
+  // Views 6-11 never collide with the commentable new-file lines 1-5.
 
   it("remaps a diff-file line number to the real new-file line", () => {
     const { payload } = run({
@@ -1211,10 +1205,8 @@ describe("post-pr-review: SKIP paths", () => {
 });
 
 describe("post-pr-review: fail loud on a crashed reviewer", () => {
-  // Run the poster expecting a NON-ZERO exit; returns { code, stderr }. A missing
-  // or unparsable review.json means the reviewer crashed before writing its
-  // verdict — that must go red, not skip green. `writeReview: false` omits
-  // review.json entirely (the crash that produced #2366's silent green).
+  // Run the poster expecting a NON-ZERO exit; returns { code, stderr }.
+  // `writeReview: false` omits review.json entirely, as a crashed reviewer does.
   function runExpectFail(review, { writeReview = true } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "prr-"));
     dirs.push(dir);

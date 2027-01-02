@@ -2,12 +2,9 @@
 puts the base tree's OTHER uses of a changed name in front of the reviewer.
 
 The defect class it answers: a change fixes the caller that failed and leaves
-the sibling caller of the same contract alone. The reviewer sees only the diff,
-so the sibling is invisible and the review reads as complete.
-
-Nothing is stubbed. Each case builds a real git repository, writes a real diff,
-and runs the real script, because the search IS `git grep` over a real index —
-a stubbed grep would test this file's idea of one.
+the sibling caller of the same contract alone, and the diff does not show it.
+Each case runs the real script over a real git repository, because the search IS
+`git grep` over a real index.
 """
 
 # covers: .github/reviewer/build-review-context.py
@@ -34,7 +31,7 @@ def diff_for(path: str, *, added: list[str], removed: list[str] = ()) -> str:
 
 
 def build(tmp_path: Path, tree: dict[str, str], diff: str) -> str:
-    """Run the real script over a real repository; return context.txt."""
+    """Run the real script; return context.txt."""
     repo = tmp_path / "repo"
     init_test_repo(repo)
     commit_files(repo, tree, "fixture")
@@ -61,9 +58,8 @@ def build(tmp_path: Path, tree: dict[str, str], diff: str) -> str:
 
 
 def test_the_sibling_caller_the_diff_left_alone_is_listed(tmp_path: Path) -> None:
-    """THE case this exists for. The diff teaches `vm-exec.sh` to report the
-    probe's status; `export.sh` still swallows it, and nothing in the diff says
-    so. A reviewer given only the diff calls the change complete."""
+    """The diff teaches `vm-exec.sh` to report the probe's status; `export.sh`
+    still swallows it, and nothing in the diff says so."""
     context = build(
         tmp_path,
         {
@@ -81,8 +77,8 @@ def test_the_sibling_caller_the_diff_left_alone_is_listed(tmp_path: Path) -> Non
 
 
 def test_the_files_the_diff_changed_are_not_listed_back(tmp_path: Path) -> None:
-    """The reviewer already has those lines. Listing them again spends budget on
-    what it can read in the diff, and buries the site it cannot."""
+    """The reviewer already has those lines, so listing them again buries the site
+    it cannot see."""
     context = build(
         tmp_path,
         {"bin/vm-exec.sh": 'probe_workspace_image "$key"\n'},
@@ -94,9 +90,8 @@ def test_the_files_the_diff_changed_are_not_listed_back(tmp_path: Path) -> None:
 def test_a_name_used_everywhere_gets_no_section_rather_than_a_truncated_one(
     tmp_path: Path,
 ) -> None:
-    """Past the per-name cap a name is not about one thing. A truncated list
-    reads as the whole set, which is worse than no list: the reviewer concludes
-    it has seen every site."""
+    """A truncated list reads as the whole set, which is worse than no list: the
+    reviewer concludes it has seen every site."""
     cap = MODULE.MAX_HITS_PER_IDENTIFIER
     tree = {f"lib/f{n}.sh": 'common_helper "$1"\n' for n in range(cap + 3)}
     tree["bin/changed.sh"] = 'common_helper "$1"\n'
@@ -119,9 +114,8 @@ def test_a_name_just_under_the_cap_is_listed_in_full(tmp_path: Path) -> None:
 
 
 def test_a_short_ordinary_word_is_not_searched(tmp_path: Path) -> None:
-    """`path` and `name` match every file in a tree and say nothing about the
-    change, so the file would be noise and the real names would fall off the
-    budget behind them."""
+    """`path` and `name` match every file in a tree, so they would push the real
+    names off the budget."""
     assert MODULE.identifiers_of(diff_for("a.sh", added=["path=$1; name=$2"])) == []
 
 
@@ -141,9 +135,7 @@ def test_a_name_the_diff_changed_outranks_one_it_only_added(tmp_path: Path) -> N
 def test_a_timed_out_search_states_the_gap_rather_than_claiming_none(
     tmp_path: Path,
 ) -> None:
-    """A can't-verify must not read as "this name is used nowhere else". The
-    search is an optimization, so a tree too large to walk says so and the job
-    stays green."""
+    """A can't-verify must not read as "this name is used nowhere else"."""
     rendered = MODULE.render({}, "deadbeef", False)
     assert "INCOMPLETE" in rendered
     assert "timed out" in rendered
@@ -161,9 +153,8 @@ def test_the_whole_file_stays_inside_its_line_budget(tmp_path: Path) -> None:
 def test_the_header_says_the_lines_are_not_from_the_pull_request(
     tmp_path: Path,
 ) -> None:
-    """The reviewer is told which of its inputs are untrusted. This file is base
-    -tree content, and a reviewer treating it as PR text would discount the one
-    input that is safe to trust."""
+    """The reviewer is told which of its inputs are untrusted. This file holds
+    base-tree content, so it is safe to trust."""
     context = build(
         tmp_path,
         {"bin/other.sh": 'probe_workspace_image "$1"\n'},
@@ -175,16 +166,14 @@ def test_the_header_says_the_lines_are_not_from_the_pull_request(
 def test_a_busy_longer_name_does_not_delete_a_shorter_one_s_section(
     tmp_path: Path,
 ) -> None:
-    """The grep matched by WORD, so the grouping must too. Attributing by
-    substring gives every `read_wsimage_path` line to `read_wsimage` as well;
-    past the per-name cap a name is DROPPED, so the shorter name loses the
-    sibling caller this file exists to surface."""
+    """Attributing by substring gives every `read_wsimage_path` line to
+    `read_wsimage` as well. Past the per-name cap a name is DROPPED, so the
+    shorter name loses its sibling caller."""
     cap = MODULE.MAX_HITS_PER_IDENTIFIER
     tree = {f"lib/busy{n}.sh": 'read_wsimage_path "$1"\n' for n in range(cap + 3)}
     tree["lib/sibling.sh"] = 'read_wsimage "$1"\n'
     tree["bin/changed.sh"] = 'read_wsimage "$1"\nread_wsimage_path "$1"\n'
-    # BOTH names are in the diff, so both are queried and one grep returns the
-    # busy lines — which is the only way the misattribution is reachable.
+    # BOTH names must be in the diff, so that one grep returns the busy lines.
     context = build(
         tmp_path,
         tree,
@@ -202,8 +191,7 @@ def test_a_name_inside_a_directory_name_does_not_collect_that_whole_tree(
     tmp_path: Path,
 ) -> None:
     """`git grep -n` prefixes each hit with `path:lineno:`, so matching the whole
-    line attributes a hit to every queried name the PATH contains. Here the
-    directory is named after one of them and its files never mention it."""
+    line attributes a hit to every queried name the PATH contains."""
     tree = {
         "seed_format/a.sh": 'common_helper "$1"\n',
         "seed_format/b.sh": 'common_helper "$1"\n',

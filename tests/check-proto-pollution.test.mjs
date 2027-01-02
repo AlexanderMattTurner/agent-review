@@ -1,9 +1,6 @@
-// Behavior test for the prototype-pollution guard. Drives the guard's REAL
-// detection (`findProblems`) over fixture sources and asserts the observable
-// verdict (flagged vs not) plus the exact finding text, and runs the CLI over
-// the current tree. Non-vacuous: every positive case asserts the specific
-// message a no-op checker could not produce, so disabling detection turns each
-// red green and fails the test.
+// Behavior test for the prototype-pollution guard. Drives the guard's real
+// detection (`findProblems`) over fixture sources, and runs the CLI over the
+// current tree.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -184,13 +181,8 @@ test("isScannable excludes generated bundles, tests, fuzz files, and out-of-scop
 });
 
 // --- integration: the CLI scans the real tree and finds it clean -------------
-// The tree carries no prototype-pollution sites, so the CLI must exit 0 with no
-// output. But a "clean" exit is also what a vacuous scan (a `**` git pathspec
-// matching zero files) produces, so this is paired with a non-vacuity assertion:
-// re-derive the scan set the CLI uses (git ls-files over SCAN_DIRS, filtered by
-// the exported isScannable) and prove it is non-empty AND includes known hook
-// files — so a too-broad exclusion that silently skips a real hook would fail
-// here rather than masquerade as a clean tree.
+// A scan that matches zero files also exits 0, so the second assertion rebuilds
+// the CLI's scan set and proves that it holds known hook files.
 test("CLI scans the real tree and finds it clean", () => {
   let stderr = "";
   let exitCode = 0;

@@ -2,15 +2,12 @@
 # Contract: sourced into strict-mode (set -euo pipefail) callers; do not re-set shell options.
 #
 # The hidden HTML-comment markers the reviewer stamps on its reviews and threads,
-# bound as bash variables from lib/shared-names.json.
+# from lib/shared-names.json.
 #
 # PROBLEM CLASS — a review marker spelled once in bash and again in JavaScript.
-# post-pr-review.mjs writes the severity and delta-read markers, and the bash
-# readers match them. Both sides read the one table, so a rename cannot leave a
-# reader looking for a string no writer emits.
 #
-# The values are fixed data, so a missing file or key fails loudly here rather than
-# binding an empty marker that every `contains` test would match.
+# A missing file or key fails loudly here, because every `contains` test matches
+# an empty marker.
 
 _REVIEW_MARKERS_JSON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shared-names.json"
 

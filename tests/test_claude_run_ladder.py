@@ -1,24 +1,15 @@
 """Behavioral tests for the credential ladder in .github/actions/claude-run.
 
-Two properties of the composite are load-bearing and neither is visible to any
-other check.
+The model guard: an EMPTY `model` renders a `--model` flag with no value, and
+claude-code-action then silently runs on its own default. The guard step refuses
+that before any rung runs.
 
-The model guard: the composite renders `--model ${{ inputs.model }}` into
-claude_args on every credential rung. An EMPTY `model` renders the flag with no
-value, and claude-code-action then silently runs on its own default. The guard
-step is the choke point: every caller reaches claude-code-action through these
-rungs, so refusing an empty model here is what makes an unpinned model
-unreachable rather than merely unlikely.
+The ladder: which rungs fire, given which tokens are configured and which work.
+An unset middle tier must not stop the tiers below it. One extra attempt repeats
+the LAST rung's credential, only when that rung's failure billed nothing.
 
-The ladder itself: which rungs actually fire, given which tokens are configured
-and which credentials work. The ladder advertises seven credentials, and a job
-whose middle-tier secret is unset must still reach the tiers below it. It also
-carries one attempt that is not a tier at all — a repeat on the PRIMARY
-credential, taken only when the primary's failure billed nothing, which is the
-only retry a caller that configures no fallback secrets can get. All of it is
-driven here by executing the action's real shell bodies and evaluating its real
-`if:` expressions against a simulated step context, never by asserting the file
-contains some string.
+The tests execute the action's real shell bodies and evaluate its real `if:`
+expressions against a simulated step context.
 
 # covers: .github/actions/claude-run/action.yaml
 """
@@ -47,11 +38,8 @@ def _steps() -> list[dict[str, Any]]:
 
 
 def _token_inputs() -> tuple[str, ...]:
-    """The credential inputs in ladder order, read off the action's own inputs.
-
-    Derived rather than listed so an eighth tier is covered by every ladder test
-    below the moment it is declared, instead of passing them by being invisible.
-    """
+    """The credential inputs in ladder order, read off the action's own inputs, so
+    a new tier is covered as soon as it is declared."""
     return tuple(
         name
         for name in _action()["inputs"]
@@ -61,10 +49,8 @@ def _token_inputs() -> tuple[str, ...]:
 
 TOKEN_INPUTS = _token_inputs()
 RUNGS = range(1, len(TOKEN_INPUTS) + 1)
-# The free same-credential retry, and the rung it repeats — both READ from the
-# action, because which rung carries the retry is a design choice the action
-# owns. It sits on the LAST rung: that is the rung a caller who configures a
-# single token reaches, and such a caller has no next credential to fall to.
+# The free same-credential retry, and the rung it repeats. It sits on the LAST
+# rung: a caller with a single token puts it there and has no next credential.
 RETRY_ATTEMPT = next(
     step_id
     for step in _steps()
@@ -90,12 +76,10 @@ def test_every_credential_input_has_a_rung_that_can_spend_it() -> None:
 
 
 def test_the_free_retry_spends_its_own_rungs_credential_and_no_other() -> None:
-    """A retry wired to any other token input is neither same-credential nor free —
-    it would spend another secret on a failure this rung might still serve, and a
-    zero-cost proof about one credential says nothing about another's bill.
-    Which input a step is wired to is invisible to the simulation below (no runner
-    resolves the `with:` block), so it is pinned against the repeated rung's own
-    expression rather than a copied literal."""
+    """A retry wired to any other token input would spend another secret, and a
+    zero-cost proof about one credential says nothing about another's bill. The
+    simulation below cannot see the `with:` block, so this compares it against
+    the repeated rung's own expression."""
     by_id = {str(s.get("id", "")): s for s in _steps()}
     assert RETRY_ATTEMPT in by_id, (
         f"no {RETRY_ATTEMPT} step — a zero-billed failure on a single-token setup "
@@ -106,10 +90,8 @@ def test_the_free_retry_spends_its_own_rungs_credential_and_no_other() -> None:
 
 
 def test_the_retry_sits_on_the_last_rung_the_ladder_can_reach() -> None:
-    """The retry is the only one a single-token caller gets, and after the
-    reorder that caller's token fills the LAST rung — every earlier tier is
-    skipped as unset. A retry left on an earlier rung would be unreachable for
-    exactly the caller it exists to serve."""
+    """A single-token caller's token fills the LAST rung, so it never reaches a
+    retry on an earlier one."""
     assert RETRY_RUNG == max(RUNGS)
 
 
@@ -135,8 +117,7 @@ def _run_guard(model: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_the_guard_runs_before_any_credential_attempt() -> None:
-    """A guard that ran after the first attempt would refuse an unpinned model
-    only once the unpinned run had already been spent."""
+    """A guard after the first attempt would refuse only once the run was spent."""
     names = [str(s.get("name", "")) for s in _steps()]
     first_attempt = next(
         i
@@ -148,10 +129,8 @@ def test_the_guard_runs_before_any_credential_attempt() -> None:
 
 @pytest.mark.parametrize("model", ["", " ", "\t", "\n", "   \n  "])
 def test_an_empty_model_is_refused(model: str) -> None:
-    """The failure direction. Whitespace counts as empty because `--model`
-    followed by blanks renders the same valueless flag an unset input does, and
-    an unset action input arrives as the empty string rather than as an absent
-    variable."""
+    """An unset action input arrives as the empty string, and `--model` followed
+    by blanks renders the same valueless flag."""
     proc = _run_guard(model)
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "model input is empty" in proc.stderr
@@ -159,8 +138,7 @@ def test_an_empty_model_is_refused(model: str) -> None:
 
 @pytest.mark.parametrize("model", ["opus", "claude-haiku-4-5"])
 def test_a_pinned_model_passes(model: str) -> None:
-    """The non-vacuity pair: the guard must not red every caller, or it would be
-    disabled rather than obeyed."""
+    """The pair: the guard must accept a real model."""
     proc = _run_guard(model)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stderr == ""
@@ -168,10 +146,8 @@ def test_a_pinned_model_passes(model: str) -> None:
 
 # --- The ladder ------------------------------------------------------------
 #
-# A GitHub Actions runner is not available here, so the ladder is exercised by
-# evaluating the action's own `if:` expressions and running its own state-step
-# shell against a simulated step context: the attempts are stubbed (a credential
-# either works or does not), every decision between them is the real thing.
+# Only the attempts are stubbed: a credential works or it does not. Every
+# decision between them runs the action's own `if:` and state-step shell.
 
 _EXPR = re.compile(r"^\$\{\{(?P<body>.*)\}\}$", re.DOTALL)
 _TERM = re.compile(
@@ -183,9 +159,7 @@ _TERM = re.compile(
 def _read(reference: str, ctx: dict[str, Any]) -> str:
     """Resolve one `steps.<id>.outputs.<name>` / `inputs.<name>` reference.
 
-    An unresolvable reference is the empty string, matching the runner: a
-    skipped step's outputs are absent, which is exactly the state the ladder's
-    gap handling turns on.
+    Like the runner, a skipped step's outputs resolve to the empty string.
     """
     parts = reference.split(".")
     if parts[0] == "inputs":
@@ -194,13 +168,8 @@ def _read(reference: str, ctx: dict[str, Any]) -> str:
 
 
 def _evaluate_condition(condition: str, ctx: dict[str, Any]) -> bool:
-    """Evaluate an `if:` from the grammar the ladder is allowed to use.
-
-    That grammar is a conjunction of comparisons against string literals — the
-    boring shape credential-handling gates are held to. Anything richer raises
-    instead of quietly evaluating, so a clever expression fails this suite
-    rather than shipping unverified.
-    """
+    """Evaluate an `if:` that is a conjunction of comparisons against string
+    literals. Anything richer raises, so an unverifiable gate fails this suite."""
     result = True
     for raw in condition.split("&&"):
         term = _TERM.match(raw.strip())
@@ -253,7 +222,7 @@ def _run_state_step(
 
 
 class LadderRun:
-    """What the ladder did: which attempts it spent, and what it reported back."""
+    """Which attempts the ladder spent, and what it reported back."""
 
     def __init__(self) -> None:
         self.attempts: list[str] = []
@@ -272,13 +241,10 @@ def _simulate(
 ) -> LadderRun:
     """Run the ladder with `configured` tokens present and `working` ones alive.
 
-    `zero_billed` is what claude-run-errored.sh reports for every attempt of
-    this run: true models the failure that never reached inference (a provider
-    blip, a dead token), false the one that billed real money and then failed on
-    the work. `retry_works` says whether the free same-credential repeat
-    succeeds, which is independent of `working` — the whole premise of that rung
-    is that the same credential can fail once and serve the next request.
-    """
+    `zero_billed` is what claude-run-errored.sh reports for every attempt: true
+    for a failure that never reached inference, false for one that billed.
+    `retry_works` is independent of `working`: a credential can fail once and
+    serve the next request."""
     inputs = dict.fromkeys(TOKEN_INPUTS, "")
     for rung in configured:
         inputs[TOKEN_INPUTS[rung - 1]] = f"token-{rung}"
@@ -304,11 +270,8 @@ def _simulate(
             run.attempts.append(step_id)
             ctx["steps"][step_id] = {"execution_file": f"execution-{step_id}.json"}
         elif _CHECK_ID.match(step_id):
-            # claude-run-errored.sh's verdict for this attempt, from the same
-            # input it reads: an attempt that never wrote a log is errored.
-            # zero_cost is reported independently of errored — a healthy run can
-            # bill nothing — so a gate that read it alone would retry a
-            # successful attempt.
+            # An attempt that never wrote a log is errored. zero_cost is
+            # independent of errored, because a healthy run can bill nothing.
             attempt = f"a{step_id[1:]}"
             ran = attempt in ctx["steps"]
             ctx["steps"][step_id] = {
@@ -324,8 +287,7 @@ def _simulate(
         elif str(step.get("name", "")).startswith("Back off"):
             run.backoffs.append(int(step["env"]["BACKOFF_SECONDS"]))
         elif str(step.get("name", "")) == "Propagate failover result":
-            # The composite's only failure verdict: the propagate step fires
-            # exactly when no attempt produced a non-errored run.
+            # The propagate step is the composite's only failure verdict.
             run.errored = "true"
 
     run.errored = run.errored or "false"
@@ -334,19 +296,15 @@ def _simulate(
 
 
 def test_a_gap_in_the_token_list_does_not_truncate_the_ladder(tmp_path: Path) -> None:
-    """Tiers 3, 5 and 6 hold live secrets while tier 4 is unset. Gating each rung
-    on its immediate predecessor's check makes the unset tier's SKIPPED check the
-    terminator, so tiers 5 and 6 never fire and the job dies holding two unspent
-    credentials."""
+    """Tier 4 is unset between live tiers 3 and 5. Its SKIPPED check must not end
+    the ladder, or tiers 5 and 6 never fire."""
     run = _simulate(tmp_path, configured={1, 3, 5, 6})
     assert run.attempts == ["a1", "a3", "a5", "a6"]
 
 
 def test_the_free_retry_does_not_swallow_the_ladders_failure(tmp_path: Path) -> None:
-    """The retry is the ladder's last step, so the pending state passes THROUGH
-    it to the propagate gate. A retry that reported its own skip or failure as
-    an answer would turn an exhausted ladder green — the one outcome the
-    propagate step exists to make loud."""
+    """The pending state passes THROUGH the retry to the propagate gate. A retry
+    that reported its own skip as an answer would turn an exhausted ladder green."""
     run = _simulate(tmp_path, configured={1, 3, 5, 6}, zero_billed=True)
     assert run.attempts == ["a1", "a3", "a5", "a6"]
     assert run.errored == "true"
@@ -355,10 +313,8 @@ def test_the_free_retry_does_not_swallow_the_ladders_failure(tmp_path: Path) -> 
 def test_a_setup_holding_only_the_last_rung_pays_for_no_earlier_tier(
     tmp_path: Path,
 ) -> None:
-    """The minimal setup: one token, in the last rung. Every earlier tier is
-    unset, and an unset tier must be SKIPPED rather than attempted — an
-    unconditional first rung spends a dead invocation plus a backoff before the
-    ladder reaches the only credential the caller actually has."""
+    """One token, in the last rung. Attempting an unset tier would spend a dead
+    invocation and a backoff before the only real credential."""
     run = _simulate(tmp_path, configured={max(RUNGS)})
     assert run.attempts == [f"a{max(RUNGS)}"]
     assert run.backoffs == [], "an unset tier must cost no wait either"
@@ -373,8 +329,7 @@ def test_every_configured_rung_is_spent_before_the_ladder_gives_up(
 
 @pytest.mark.parametrize("gap", [2, 3, 4, 5, 6])
 def test_each_single_unset_tier_is_stepped_over(tmp_path: Path, gap: int) -> None:
-    """Member-by-member over the tiers that can be a gap: rung 1 is required and
-    the last rung has no successor to strand."""
+    """Every tier but the last can be a gap; the last has no successor to strand."""
     configured = set(RUNGS) - {gap}
     run = _simulate(tmp_path, configured=configured)
     assert run.attempts == [f"a{rung}" for rung in sorted(configured)]
@@ -384,8 +339,8 @@ def test_each_single_unset_tier_is_stepped_over(tmp_path: Path, gap: int) -> Non
 def test_the_ladder_stops_at_the_first_credential_that_works(
     tmp_path: Path, winner: int
 ) -> None:
-    """The non-vacuity pair for the gap tests: a ladder that ignored `errored`
-    entirely would also pass them, while burning every token on every run."""
+    """The pair for the gap tests: a ladder that ignored `errored` would pass them
+    while it burned every token on every run."""
     run = _simulate(tmp_path, configured=set(RUNGS), working={winner})
     assert run.attempts == [f"a{rung}" for rung in range(1, winner + 1)]
     assert run.errored == "false"
@@ -395,18 +350,14 @@ def test_the_ladder_stops_at_the_first_credential_that_works(
 def test_an_exhausted_ladder_fails_rather_than_reporting_success(
     tmp_path: Path,
 ) -> None:
-    """The composite must never hand a caller a green verdict for a run no
-    credential completed — the propagate step is the caller's only failure
-    signal."""
+    """The caller must never see green for a run no credential completed."""
     run = _simulate(tmp_path, configured=set(RUNGS))
     assert run.errored == "true"
     assert run.execution_file == f"execution-a{len(TOKEN_INPUTS)}.json"
 
 
 def test_a_lone_dead_primary_still_fails(tmp_path: Path) -> None:
-    """No fallback is configured and the failure billed, so no retry gate can be
-    true; the primary's check is ungated precisely so the verdict is never empty
-    here."""
+    """No fallback is configured and the failure billed, so nothing can retry."""
     run = _simulate(tmp_path, configured={1})
     assert run.attempts == ["a1"]
     assert run.errored == "true"
@@ -422,16 +373,10 @@ def test_a_lone_dead_primary_still_fails(tmp_path: Path) -> None:
 def test_only_a_zero_billed_failure_earns_a_free_same_credential_retry(
     tmp_path: Path, zero_billed: bool, expected: list[str]
 ) -> None:
-    """Both directions of the rung's whole reason to exist, on the configuration
-    that has no other retry available at all — the primary token alone.
+    """Both directions, with only the last rung's token configured.
 
-    zero_billed: the failure never reached inference, so the blip and the dead
-    token are indistinguishable and one repeat costs nothing either way. Without
-    this rung the ladder answers a blip by walking to a credential this caller
-    does not have, and the attempt is lost with ZERO retries.
-
-    not zero_billed: the run reached inference and failed on the work, so a
-    repeat on the same credential would spend real money to fail the same way.
+    zero_billed: the failure never reached inference, so one repeat is free.
+    Otherwise the run failed on the work, and a repeat would bill again.
     """
     run = _simulate(tmp_path, configured={RETRY_RUNG}, zero_billed=zero_billed)
     assert run.attempts == expected
@@ -439,10 +384,8 @@ def test_only_a_zero_billed_failure_earns_a_free_same_credential_retry(
 
 @pytest.mark.parametrize("zero_billed", [True, False])
 def test_a_non_errored_run_is_never_retried(tmp_path: Path, zero_billed: bool) -> None:
-    """zero_cost is orthogonal to errored — a successful run that happens to
-    bill nothing still reports zero_cost=true — so a gate reading it alone would
-    repeat a run that already delivered. The cumulative ladder state is the
-    other half of the gate, and this is what proves it is still being read."""
+    """A successful run can report zero_cost=true, so the retry gate must also
+    read the cumulative ladder state."""
     run = _simulate(
         tmp_path, configured=set(RUNGS), working={1}, zero_billed=zero_billed
     )
@@ -455,10 +398,8 @@ def test_a_non_errored_run_is_never_retried(tmp_path: Path, zero_billed: bool) -
 def test_the_outputs_report_the_free_retry_when_it_is_the_last_attempt(
     tmp_path: Path, retry_works: bool
 ) -> None:
-    """The newest-first `||` chain must place the retry ahead of the rung it
-    repeats, or
-    the caller reads the log of a superseded attempt — a stale execution_file
-    for check-claude-execution.sh to classify."""
+    """The `||` chain must put the retry ahead of the rung it repeats, or the
+    caller classifies a superseded attempt's log."""
     run = _simulate(
         tmp_path, configured={RETRY_RUNG}, zero_billed=True, retry_works=retry_works
     )
@@ -468,19 +409,16 @@ def test_the_outputs_report_the_free_retry_when_it_is_the_last_attempt(
 
 
 def test_a_successful_free_retry_ends_the_ladder_green(tmp_path: Path) -> None:
-    """The retry joins the cumulative state rather than sitting beside it: a
-    repeat that delivered must leave the ladder reporting success, or the
-    propagate gate fails a run that actually got its answer."""
+    """A repeat that delivered must leave the ladder reporting success, or the
+    propagate gate fails a run that got its answer."""
     run = _simulate(tmp_path, configured=set(RUNGS), zero_billed=True, retry_works=True)
     assert run.attempts == [f"a{rung}" for rung in RUNGS] + [RETRY_ATTEMPT]
     assert run.errored == "false"
 
 
 def test_the_free_retry_waits_out_the_blip_before_repeating(tmp_path: Path) -> None:
-    """A repeat fired back-to-back lands inside the same sub-second fault the
-    first attempt hit, so the rung would answer a blip by confirming it. The
-    wait is the rung's whole mechanism, and here no credential backoff can
-    supply it."""
+    """A back-to-back repeat lands inside the same sub-second fault the first
+    attempt hit."""
     run = _simulate(tmp_path, configured={RETRY_RUNG}, zero_billed=True)
     assert len(run.backoffs) == 1, "the free retry fired with no wait before it"
     assert run.backoffs[0] >= 5, "a sub-5s wait does not outlast a provider blip"
@@ -488,16 +426,10 @@ def test_the_free_retry_waits_out_the_blip_before_repeating(tmp_path: Path) -> N
 
 
 def test_each_retry_waits_and_the_total_wait_is_bounded(tmp_path: Path) -> None:
-    """A credential-side rejection costs ~500ms, so an unspaced ladder is spent
-    in seconds and one provider blip takes every rung. The waits must therefore
-    be real and escalating — and bounded, or a dead-credential run holds a
-    runner.
-
-    Scoped to the CREDENTIAL ladder (a billed failure, so the free
-    same-credential rung is skipped): that rung's own wait is a separate
-    property, since it is free and so wants the shortest wait that clears a blip
-    rather than an escalating one.
-    """
+    """A credential-side rejection costs ~500ms, so without real waits one
+    provider blip takes every rung. The waits escalate, and are bounded so a run
+    of dead credentials does not hold a runner. The failure here is billed, which
+    skips the free retry and its separate, shorter wait."""
     run = _simulate(tmp_path, configured=set(RUNGS))
     assert len(run.backoffs) == len(RUNGS) - 1
     assert all(
@@ -509,15 +441,14 @@ def test_each_retry_waits_and_the_total_wait_is_bounded(tmp_path: Path) -> None:
 
 
 def test_no_backoff_is_spent_once_a_credential_works(tmp_path: Path) -> None:
-    """The wait is gated with its rung, so a healthy primary costs nothing."""
+    """A healthy primary waits for nothing."""
     run = _simulate(tmp_path, configured=set(RUNGS), working={1})
     assert run.backoffs == []
 
 
 def test_the_backoff_step_really_sleeps_for_its_configured_seconds() -> None:
-    """The `if:` simulation above reads the declared budget; this proves the
-    body the runner executes spends it, rather than merely carrying the
-    number."""
+    """The simulation above only reads the declared budget; this proves the body
+    spends it."""
     step = next(s for s in _steps() if str(s.get("name", "")).startswith("Back off"))
     started = time.monotonic()
     proc = subprocess.run(
@@ -533,15 +464,11 @@ def test_the_backoff_step_really_sleeps_for_its_configured_seconds() -> None:
 
 
 def test_every_retry_rung_is_preceded_by_a_backoff_on_its_own_gate() -> None:
-    """Choke-point uniformity: one unspaced rung is enough for a blip to take
-    two credentials at once. A wait on a looser gate would idle a runner before
-    an attempt that never happens; on a tighter one it would let a rung through
-    unspaced.
+    """One unspaced rung lets a blip take two credentials at once, and a looser
+    gate idles a runner before an attempt that never happens.
 
-    A credential rung's backoff carries ONE extra clause its attempt does not:
-    the wait straddles a blip BETWEEN two attempts, so it is skipped until some
-    attempt has actually run. Without it a setup holding only the last rung
-    waits out every earlier tier's backoff before its single attempt."""
+    A credential rung's backoff carries ONE extra clause: it is skipped until some
+    attempt has run, so a setup holding only the last rung waits for nothing."""
     steps = _steps()
     for index, step in enumerate(steps):
         rung = str(step.get("id", ""))

@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 # Fold the merge-delta reviewer's findings INTO the remerge-diff sticky comment as a
-# delimited block ($STICKY_REVIEW_START..$STICKY_REVIEW_END), which remerge-diff-comment.sh
-# preserves when it refreshes the deltas. The model's text derives from the untrusted
-# merge delta, so it passes through the sanitizer before it reaches a posted comment.
+# delimited block, which remerge-diff-comment.sh preserves when it refreshes the deltas.
 # Advisory only: this posts a comment, never a REQUEST_CHANGES review.
 #
-# Runs whenever the prepare step SUCCEEDED, so the block stays truthful: merge-review.md
-# present gives the findings, absent says the head has no hand-authored merge deltas.
-#
-# Fallback: with no remerge-diff comment (a fork PR, or a race), the review lives on its
-# OWN sticky. A concern creates that fallback; a clean verdict only updates one.
+# With no remerge-diff comment (a fork PR, or a race), the review lives on its OWN
+# sticky. A concern creates that fallback; a clean verdict only updates one.
 #
 # Requires: GH_TOKEN, GH_REPO, PR, PR_INPUT_DIR; node with the sanitizer on the
-# module path.
+# module path. An absent merge-review.md means the head has no hand-authored deltas.
 set -euo pipefail
 
 : "${PR:?PR number required}"
@@ -35,8 +30,7 @@ block="$(mktemp)"
   printf '%s\n' "$STICKY_REVIEW_START"
   printf '## Merge-resolution review\n\n'
   if [[ "$had_deltas" == "true" ]]; then
-    # Clean the model output before it reaches the comment: a `<!--` it echoed from the
-    # merge deltas could otherwise close this block early with a forged $STICKY_REVIEW_END.
+    # A `<!--` echoed from the merge deltas could forge $STICKY_REVIEW_END.
     node .github/reviewer/lib-model-text.mjs <"$review"
   else
     printf 'No merge-resolution deltas on the current head.\n'
@@ -45,15 +39,13 @@ block="$(mktemp)"
   printf '%s\n' "$STICKY_REVIEW_END"
 } >"$block"
 
-# The shared predicate reads the verdict, so a review that quotes the all-clear among
-# findings is a concern here, exactly as it is to the resolver's self-review.
+# A review that quotes the all-clear among findings is still a concern.
 is_concern=false
 if [[ "$had_deltas" == "true" ]] && ! review_is_clean "$review"; then
   is_concern=true
 fi
 
-# Capture each listing on its own line so an auth/list failure is
-# distinguishable from "no such comment" — masking both would double-post.
+# Captured first, so a failed listing never reads as "no such comment" and double-posts.
 delta_list="$(sticky_comment_ids "$GH_REPO" "$PR" "$STICKY_DELTA_MARKER")"
 delta_id="${delta_list%%$'\n'*}"
 

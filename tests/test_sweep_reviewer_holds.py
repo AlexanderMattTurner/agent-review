@@ -1,10 +1,7 @@
 """The sweep is the only path that re-derives reviewer state for a PR nothing
-pushed to: GitHub fires no workflow event when a review thread is resolved, so an
-author who resolves every finding and pushes nothing would sit behind a red
-`Automated review posted` check until their next push.
+pushed to, because GitHub fires no workflow event when a review thread is resolved.
 
-What the sweep itself decides is which PRs it covers and what it hands each
-per-PR script, so that is what these tests observe.
+These tests observe which PRs it covers and what it hands each per-PR script.
 """
 
 import json
@@ -15,8 +12,7 @@ from pathlib import Path
 from tests._helpers import REPO_ROOT
 
 SCRIPT = REPO_ROOT / ".github" / "scripts" / "sweep-reviewer-holds.sh"
-# Each per-PR script the sweep runs, at the path it runs it from — relative to
-# the sweep's own directory, because that is how the sweep resolves them.
+# Each per-PR script the sweep runs, relative to the sweep's own directory.
 SIBLINGS = {
     "approve-if-reviewer-hold-clear.sh": "approve-if-reviewer-hold-clear.sh",
     "review-findings-gate.sh": "../reviewer/review-findings-gate.sh",
@@ -30,14 +26,8 @@ def run_sweep(
     """Sweep `prs`; return the exit code and each per-PR script's `PR REPORT_SHA`
     lines, in call order.
 
-    The sweep runs its siblings by path, so it runs here out of a sandbox holding
-    recording stands-in for them. They stand in for scripts that would each spend
-    real GitHub API calls; the sweep's own contract is which PRs reach them and
-    with what, which is what the recordings carry. `gh` is stubbed for the same
-    reason — the PR listing is a live API read — and answers only `gh pr list`,
-    so a sweep that grew a second API call would come back empty rather than
-    silently satisfied.
-    """
+    The siblings are recording stand-ins in a sandbox, and the `gh` stub answers
+    only `gh pr list`, so a second API call would come back empty."""
     sandbox = tmp_path / "scripts"
     sandbox.mkdir()
     shutil.copy(SCRIPT, sandbox / SCRIPT.name)
@@ -94,16 +84,14 @@ def pull_request(
 
 
 def test_the_sweep_re_posts_the_gate_verdict_on_each_swept_head(tmp_path: Path) -> None:
-    """Without this the gate never re-runs for a PR whose findings were resolved
-    with no follow-up push, and the required check stays red on handled work."""
+    """Without this the required check stays red on findings already resolved."""
     code, calls = run_sweep(tmp_path, [pull_request(7, head="deadbeef")])
     assert code == 0
     assert calls["review-findings-gate.sh"] == ["7 deadbeef"]
 
 
 def test_the_sweep_still_clears_the_reviewer_hold(tmp_path: Path) -> None:
-    """The gate re-post is added work, not a replacement: a stale hold blocks the
-    merge whatever the gate says."""
+    """A stale hold blocks the merge whatever the gate says."""
     code, calls = run_sweep(tmp_path, [pull_request(7)])
     assert code == 0
     assert calls["approve-if-reviewer-hold-clear.sh"] == ["7 "]
@@ -141,9 +129,8 @@ def test_a_pr_with_no_readable_head_gets_no_verdict_and_reds_the_sweep(
 
 # ── The accumulated review ───────────────────────────────────────────────────
 #
-# The sweep is also the only clock the accumulated read has: nothing else asks,
-# twice an hour, whether a PR has stopped moving. It SELECTS the PRs; every
-# readiness question stays in dispatch-delta-review.sh.
+# The sweep SELECTS the PRs; every readiness question stays in
+# dispatch-delta-review.sh.
 
 
 def test_every_swept_pr_is_offered_for_an_accumulated_review(tmp_path: Path) -> None:
@@ -162,8 +149,7 @@ def test_every_swept_pr_is_offered_for_an_accumulated_review(tmp_path: Path) -> 
 def test_a_repo_that_names_no_reviewer_workflow_asks_for_none(
     tmp_path: Path,
 ) -> None:
-    """A consumer keeps the one-read-per-PR behaviour it had by naming no
-    workflow, and pays nothing per sweep per PR for the choice."""
+    """A consumer that names no workflow gets no accumulated read, at no cost."""
     code, calls = run_sweep(tmp_path, [pull_request(11)])
     assert code == 0
     assert calls["dispatch-delta-review.sh"] == []

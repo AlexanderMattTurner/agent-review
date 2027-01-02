@@ -84,13 +84,9 @@ def _gate_proc(
 ) -> tuple[subprocess.CompletedProcess, Path]:
     """Run the gate against a `gh` stub; return the process and its call log.
 
-    `thread_pages` is one GraphQL PAGE of review threads per element. `gh api
-    graphql --paginate --jq` applies the filter to each page separately and
-    concatenates the results, so the stub does the same — a single-payload stub
-    never exercises the gate's cross-page sum.
-
-    `report_sha=None` is the merge-queue leg, where the exit code IS the verdict.
-    """
+    `thread_pages` is one GraphQL PAGE of review threads per element. Like gh, the
+    stub applies `--jq` to each page separately and concatenates the results.
+    `report_sha=None` is the merge-queue leg, where the exit code IS the verdict."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "reviews.json").write_text(
         json.dumps(
@@ -152,8 +148,7 @@ exit 0
             "GATE_CONTEXT": CONTEXT,
             "SEVERITY_CONFIG": str(severity_config),
             "UNREVIEWED_STATE": unreviewed_state,
-            # Left OUT when None, which is how a consumer that runs no
-            # accumulated read keeps the PR-scoped predicate it had.
+            # Left OUT when None, as a consumer with no accumulated read does.
             **(
                 {}
                 if max_delta_reviews is None

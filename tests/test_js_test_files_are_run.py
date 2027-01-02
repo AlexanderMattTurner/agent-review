@@ -1,16 +1,8 @@
 """Every `*.test.mjs` in the tree must be matched by the `pnpm test` runner.
 
-`node --test` takes an explicit list of glob patterns, and a suite that no
-pattern reaches is simply never loaded — the run reports a healthy pass count
-while that module is unverified. Nothing else catches it: the file exists, its
-assertions are real, and reading either the suite or `package.json` alone shows
-nothing wrong. It is a silent single-token omission (a glob rooted at one
-directory, a suite added under another), and adding a directory makes it easy to
-reintroduce.
-
-So this iterates the single source — the test files that actually exist — and
-asserts the second copy (the runner's pattern list) reaches each one, rather
-than naming any suite. A new suite anywhere is covered with no edit here.
+`node --test` takes an explicit list of glob patterns and never loads a suite that
+no pattern reaches, yet the run still passes. This checks every test file that
+exists, so a new suite needs no edit here.
 """
 
 import json
@@ -24,12 +16,8 @@ PACKAGE_JSON = REPO_ROOT / "package.json"
 
 
 def _runner_patterns() -> list[str]:
-    """The glob patterns `pnpm test` hands to `node --test`.
-
-    Fails loudly when the command no longer contains a `node --test` invocation:
-    a restructured script must re-derive this, never silently match nothing and
-    let the assertion below pass vacuously.
-    """
+    """The glob patterns `pnpm test` hands to `node --test`. Fails loudly when the
+    command has no `--test` flag, so the assertion below cannot pass vacuously."""
     test_script = json.loads(PACKAGE_JSON.read_text())["scripts"]["test"]
     tokens = shlex.split(test_script)
     assert "--test" in tokens, (
@@ -47,11 +35,8 @@ def _runner_patterns() -> list[str]:
 
 
 def _tracked_js_test_files() -> set[str]:
-    """Repo-relative paths of every tracked `*.test.mjs`.
-
-    Reads git's index rather than walking the filesystem so an untracked scratch
-    file in a working tree can never fail the suite.
-    """
+    """Repo-relative paths of every tracked `*.test.mjs`. Reads git's index, so an
+    untracked scratch file cannot fail the suite."""
     out = subprocess.run(
         ["git", "ls-files", "*.test.mjs"],
         cwd=REPO_ROOT,

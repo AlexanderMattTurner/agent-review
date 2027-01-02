@@ -2,12 +2,9 @@
 lifted without a human, so its refusals matter more than its successes.
 
 The `gh` stub here RUNS the script's own `--jq` filters over canned GraphQL
-responses rather than returning pre-filtered output. That is deliberate: both
-safety properties — never dismiss a review this bot did not write, and never
-count a Resolve click with no written reply as a clearing signal — live
-entirely inside those filters — as does the scoping that keeps an earlier hold
-cycle's resolution from vouching for the current one — and a stub that ignored
-`--jq` would report them working while testing nothing.
+responses. Every safety property lives inside those filters: never dismiss a
+review this bot did not write, never count a Resolve click with no written reply,
+and never let an earlier hold cycle's resolution vouch for the current one.
 """
 
 import json
@@ -45,13 +42,11 @@ def thread(
     body: str = "a finding",
     replies: int = 1,
 ) -> dict:
-    """One review thread. `resolved_by` is the login GitHub records on Resolve;
-    it is null on an unresolved thread, and on a resolved one whose resolver the
-    token cannot see. `opened_by_review_at` is the `submittedAt` of the review
-    that opened the thread, which is what ties the thread to one hold cycle.
-    `replies` counts the comments after the root, which GitHub reports in
-    `comments.totalCount` whatever page size the query asked for. It defaults
-    to one, so a resolved thread is settled unless a test says otherwise."""
+    """One review thread. GitHub records no `resolvedBy` on an unresolved thread,
+    or when the token cannot see the resolver. `opened_by_review_at` is the
+    `submittedAt` of the review that opened the thread, which ties it to one hold
+    cycle. `replies` counts the comments after the root; it defaults to one, so a
+    resolved thread is settled unless a test says otherwise."""
     by = {"login": resolved_by} if resolved and resolved_by else None
     return {
         "isResolved": resolved,
@@ -224,8 +219,8 @@ SPENT_PAT = "spent-pat"
 
 
 def test_a_spent_top_rung_falls_through_to_one_with_quota(tmp_path: Path):
-    """THE regression. A configured-but-spent PAT used to take this step down at
-    its first API call, with the Actions token below it still holding quota."""
+    """A configured-but-spent PAT must not take this step down while the Actions
+    token below it still holds quota."""
     res, _ = run(
         tmp_path,
         **CLEARED,
